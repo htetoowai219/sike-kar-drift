@@ -12,6 +12,9 @@ export default defineConfig({
       '/healthz': {
         target: 'http://localhost:3001',
       },
+      '/analytics': {
+        target: 'http://localhost:3001',
+      },
     },
   },
 });

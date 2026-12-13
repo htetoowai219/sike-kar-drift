@@ -9,7 +9,13 @@ import {
   SIKE_KAR_RADIUS,
   forwardFromYaw,
 } from '../types';
-import { ITEM_CRATE_SPOTS, SharedCrateSlot } from '../shared/protocol';
+import {
+  ITEM_CRATE_SPOTS,
+  MP_SCAVENGER_TOLL_PASS_MS,
+  MP_TOLL_PASS_MS,
+  SharedCrateSlot,
+  rollMpItemId,
+} from '../shared/protocol';
 import { TownWorld } from '../world/TownWorld';
 import { SikeKarController } from '../physics/SikeKarController';
 import { PoliceManager } from '../entities/PoliceManager';
@@ -40,6 +46,7 @@ interface CachedCoinMaterials {
 interface ActiveSpikeStrip {
   mesh: THREE.Group;
   x: number;
+  y: number;
   z: number;
   life: number;
 }
@@ -61,10 +68,12 @@ interface ActivePulseRing {
   maxLife: number;
 }
 
-const SOLO_ACTIVE_CRATE_COUNT = 8;
+const SOLO_ACTIVE_CRATE_COUNT = 5;
+const SOLO_ITEM_WINDUP_SEC = 1.0;
 
 export class ItemManager {
   private readonly crates: RoadItemCrate[] = [];
+  private readonly soloRespawnTimers: number[] = [];
   private readonly spikes: ActiveSpikeStrip[] = [];
   private readonly barrels: ActiveBarrel[] = [];
   private readonly pulseRings: ActivePulseRing[] = [];
@@ -91,6 +100,15 @@ export class ItemManager {
 
   private equippedItem: ItemId | null = null;
   private ammo = 0;
+  private armingItem: ItemId | null = null;
+  private armingRemaining = 0;
+  private armingMax = SOLO_ITEM_WINDUP_SEC;
+  private armingEmitAccum = 0;
+  private tollPassRemaining = 0;
+  private tollPassMax = 10.0;
+  private tollPassEmitAccum = 0;
+  private soloItemDamageMult = 1.0;
+  private soloScavengerActive = false;
   private elapsed = 0;
   private multiplayerMode = false;
   private readonly mpClaimSentIds = new Set<number>();
@@ -152,15 +170,15 @@ export class ItemManager {
         return 0x38bdf8;
       case 'rocket':
         return 0xff6b2b;
+      case 'oil_slick':
+        return 0xa855f7;
+      case 'toll_pass':
+        return 0x22c55e;
     }
   }
 
   private rollRandomItemId(): ItemId {
-    const r = Math.random();
-    if (r < 0.14) return 'rocket';
-    if (r < 0.45) return 'spikes';
-    if (r < 0.76) return 'barrel';
-    return 'jammer';
+    return rollMpItemId();
   }
 
   private buildItemCrates(): void {
@@ -243,19 +261,39 @@ export class ItemManager {
     this.multiplayerMode = false;
     this.equippedItem = null;
     this.ammo = 0;
+    this.armingItem = null;
+    this.armingRemaining = 0;
+    this.armingMax = SOLO_ITEM_WINDUP_SEC;
+    this.armingEmitAccum = 0;
+    this.tollPassRemaining = 0;
+    this.tollPassMax = 10.0;
+    this.tollPassEmitAccum = 0;
+    this.soloItemDamageMult = 1.0;
+    this.soloScavengerActive = false;
+    this.soloRespawnTimers.length = 0;
     this.mpClaimSentIds.clear();
     this.mpPendingUse = false;
+    this.fx.cancelItemArming('local');
     this.clearActiveEffects();
+
+    const indices = this.crates.map((_, idx) => idx);
+    for (let i = indices.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [indices[i], indices[j]] = [indices[j], indices[i]];
+    }
+    const activeSet = new Set(indices.slice(0, SOLO_ACTIVE_CRATE_COUNT));
+    const guaranteed: ItemId[] = ['spikes', 'barrel', 'jammer'];
+    let gIdx = 0;
 
     for (let i = 0; i < this.crates.length; i++) {
       const c = this.crates[i];
       const [cx, cz] = ITEM_CRATE_SPOTS[i];
       c.pos.set(cx, 0, cz);
       c.group.position.copy(c.pos);
+      const enabledInSolo = activeSet.has(i);
       const itemId: ItemId =
-        i === 0 ? 'spikes' : i === 1 ? 'barrel' : i === 2 ? 'jammer' : this.rollRandomItemId();
+        enabledInSolo && gIdx < guaranteed.length ? guaranteed[gIdx++] : this.rollRandomItemId();
       this.applyCrateVisual(c, itemId);
-      const enabledInSolo = i < SOLO_ACTIVE_CRATE_COUNT;
       c.active = enabledInSolo;
       c.respawnTimer = 0;
       c.group.visible = enabledInSolo;
@@ -267,6 +305,16 @@ export class ItemManager {
     this.multiplayerMode = true;
     this.equippedItem = null;
     this.ammo = 0;
+    this.armingItem = null;
+    this.armingRemaining = 0;
+    this.armingMax = SOLO_ITEM_WINDUP_SEC;
+    this.armingEmitAccum = 0;
+    this.tollPassRemaining = 0;
+    this.tollPassMax = 10.0;
+    this.tollPassEmitAccum = 0;
+    this.soloItemDamageMult = 1.0;
+    this.soloScavengerActive = false;
+    this.soloRespawnTimers.length = 0;
     this.mpClaimSentIds.clear();
     this.mpPendingUse = false;
     this.clearActiveEffects();
@@ -308,29 +356,93 @@ export class ItemManager {
     this.mpClaimSentIds.clear();
   }
 
+  hasEquippedItem(): boolean {
+    return this.equippedItem !== null && this.ammo > 0;
+  }
+
+  isTollPassActive(): boolean {
+    return this.tollPassRemaining > 0;
+  }
+
+  grantScavengerItem(fromPos: THREE.Vector3): ItemId | null {
+    if (this.hasEquippedItem()) return null;
+    const itemId = this.rollRandomItemId();
+    this.equippedItem = itemId;
+    this.ammo = ITEMS_CATALOG[itemId].maxAmmo;
+    this.sound.playPickup();
+    this.bus.emit('floatingText', {
+      worldPos: fromPos.clone().add(new THREE.Vector3(0, 1.8, 0)),
+      text: `SCAVENGER: ${ITEMS_CATALOG[itemId].name.toUpperCase()}`,
+      kind: 'score',
+    });
+    this.bus.emit('popup', {
+      text: `CRATE LOOT: ${ITEMS_CATALOG[itemId].name.toUpperCase()} READY`,
+      tone: 'gold',
+    });
+    this.emitHud();
+    return itemId;
+  }
+
+  cancelLocalArming(ownerKey = 'local'): void {
+    this.fx.cancelItemArming(ownerKey);
+    if (this.armingItem !== null || this.mpPendingUse) {
+      this.armingItem = null;
+      this.armingRemaining = 0;
+      this.armingEmitAccum = 0;
+      this.mpPendingUse = false;
+      this.emitHud();
+    }
+  }
+
+  onMpItemArming(
+    playerId: string,
+    isLocal: boolean,
+    itemId: ItemId,
+    durationMs: number,
+    nearLocal: boolean,
+    getAnchor: () => THREE.Vector3 | null,
+  ): void {
+    const durSec = Math.max(0.15, durationMs / 1000);
+    this.fx.startItemArming(playerId, itemId, durSec, getAnchor);
+    if (isLocal || nearLocal) {
+      this.sound.playItemArming(durSec);
+    }
+    if (isLocal) {
+      this.armingItem = itemId;
+      this.armingMax = durSec;
+      this.armingRemaining = durSec;
+      this.armingEmitAccum = 0;
+      this.mpPendingUse = false;
+      this.emitHud();
+    }
+  }
+
+  onMpItemArmCancelled(playerId: string, isLocal: boolean): void {
+    this.fx.cancelItemArming(playerId);
+    if (isLocal) {
+      this.armingItem = null;
+      this.armingRemaining = 0;
+      this.armingEmitAccum = 0;
+      this.mpPendingUse = false;
+      this.emitHud();
+    }
+  }
+
   setCratesVisible(visible: boolean): void {
-    for (let i = 0; i < this.crates.length; i++) {
-      const c = this.crates[i];
-      const show = visible && (this.multiplayerMode || i < SOLO_ACTIVE_CRATE_COUNT);
-      c.active = show;
-      c.group.visible = show;
+    for (const c of this.crates) {
+      c.group.visible = visible && c.active;
     }
   }
 
   tryUseEquippedItemMp(
     player: SikeKarController,
-    world: TownWorld,
+    _world: TownWorld,
     onSendUseItem: (x: number, y: number, z: number, yaw: number) => void,
   ): void {
-    if (!this.equippedItem || this.ammo <= 0 || this.mpPendingUse) return;
-
-    if (this.equippedItem === 'spikes') {
-      const groundY = world.getSurfaceHeight(player.position.x, player.position.z, player.position.y);
-      if (player.isAirborne || player.position.y - groundY > 0.35) {
-        this.bus.emit('popup', { text: 'LAND TO DROP SPIKES!', tone: 'gold' });
-        return;
-      }
+    if (!this.equippedItem || this.ammo <= 0 || this.mpPendingUse || this.armingItem !== null) {
+      return;
     }
+    if (player.wreckedLocked) return;
 
     this.mpPendingUse = true;
     onSendUseItem(player.position.x, player.position.y, player.position.z, player.yaw);
@@ -346,6 +458,7 @@ export class ItemManager {
     player: SikeKarController,
     onCameraTrauma: (amount: number) => void,
     isLocalOrigin: boolean,
+    scavengerActive = false,
   ): void {
     const nearLocal =
       isLocalOrigin || Math.hypot(x - player.position.x, z - player.position.z) <= 28;
@@ -361,6 +474,7 @@ export class ItemManager {
       onCameraTrauma,
       isLocalOrigin,
       nearLocal,
+      scavengerActive,
     );
   }
 
@@ -376,8 +490,10 @@ export class ItemManager {
     onCameraTrauma: (amount: number) => void,
     announcePopup: boolean,
     triggerTrauma: boolean,
+    scavengerActive = false,
   ): void {
     forwardFromYaw(originYaw, this.tmpFwd);
+    const dmgScale = scavengerActive ? 1.2 : 1.0;
 
     switch (item) {
       case 'spikes': {
@@ -396,7 +512,7 @@ export class ItemManager {
           g.add(sp);
         }
         this.scene.add(g);
-        this.spikes.push({ mesh: g, x: sx, z: sz, life: 20.0 });
+        this.spikes.push({ mesh: g, x: sx, y: spikeGroundY, z: sz, life: 20.0 });
         if (triggerTrauma) {
           this.sound.playItemThrow();
         }
@@ -476,7 +592,7 @@ export class ItemManager {
             if (Math.hypot(cop.pos.x - originX, cop.pos.z - originZ) <= 24.0) {
               cop.stunTimer = Math.max(cop.stunTimer, 4.5);
               cop.speed *= 0.2;
-              police.damageCop(cop, 35, onCameraTrauma);
+              police.damageCop(cop, 35 * dmgScale, onCameraTrauma);
               hits += 1;
             }
           }
@@ -511,45 +627,65 @@ export class ItemManager {
         }
         break;
       }
+
+      case 'oil_slick': {
+        // In MP, server broadcasts oil_slick_spawned so all clients spawn with identical radius/owner grace;
+        // in Solo, spawn directly here.
+        if (!this.multiplayerMode) {
+          const sx = originX - this.tmpFwd.x * 2.2;
+          const sz = originZ - this.tmpFwd.z * 2.2;
+          const radius = scavengerActive ? 4.0 : 2.8;
+          world.spawnOilSlick(sx, sz, radius, 16.0, 1.0, true, originY);
+        }
+        if (triggerTrauma) {
+          this.sound.playItemThrow();
+        }
+        if (announcePopup) {
+          this.bus.emit('popup', { text: 'OIL SLICK DROPPED!', tone: 'gold' });
+        }
+        break;
+      }
+
+      case 'toll_pass': {
+        const durSec =
+          (scavengerActive ? MP_SCAVENGER_TOLL_PASS_MS : MP_TOLL_PASS_MS) / 1000;
+        if (localPlayer) {
+          this.tollPassMax = durSec;
+          this.tollPassRemaining = durSec;
+          localPlayer.setTollPassActive(true);
+          this.sound.playTollPass();
+          this.fx.spawnSkillVfx('street_smart', localPlayer.position);
+          if (announcePopup) {
+            this.bus.emit('popup', {
+              text: `TOLL PASS ACTIVE! (${Math.round(durSec)}s)`,
+              tone: 'heal',
+            });
+          }
+          this.emitHud();
+        } else if (triggerTrauma) {
+          this.sound.playTollPass();
+        }
+        break;
+      }
     }
   }
 
   tryUseEquippedItem(
     player: SikeKarController,
-    police: PoliceManager,
-    world: TownWorld,
-    onCameraTrauma: (amount: number) => void,
+    _police: PoliceManager,
+    _world: TownWorld,
+    _onCameraTrauma: (amount: number) => void,
   ): void {
-    if (!this.equippedItem || this.ammo <= 0) return;
-
-    const item = this.equippedItem;
-    if (item === 'spikes') {
-      const groundY = world.getSurfaceHeight(player.position.x, player.position.z, player.position.y);
-      if (player.isAirborne || player.position.y - groundY > 0.35) {
-        this.bus.emit('popup', { text: 'LAND TO DROP SPIKES!', tone: 'gold' });
-        return;
-      }
+    if (!this.equippedItem || this.ammo <= 0 || this.armingItem !== null || player.wreckedLocked) {
+      return;
     }
 
-    this.ammo -= 1;
-    this.spawnItemDeployment(
-      item,
-      player.position.x,
-      player.position.y,
-      player.position.z,
-      player.yaw,
-      world,
-      police,
-      player,
-      onCameraTrauma,
-      true,
-      true,
-    );
-
-    if (this.ammo <= 0) {
-      this.equippedItem = null;
-      this.ammo = 0;
-    }
+    this.armingItem = this.equippedItem;
+    this.armingMax = SOLO_ITEM_WINDUP_SEC;
+    this.armingRemaining = SOLO_ITEM_WINDUP_SEC;
+    this.armingEmitAccum = 0;
+    this.sound.playItemArming(SOLO_ITEM_WINDUP_SEC);
+    this.fx.startItemArming('local', this.armingItem, SOLO_ITEM_WINDUP_SEC, () => player.position);
     this.emitHud();
   }
 
@@ -564,11 +700,41 @@ export class ItemManager {
   ): void {
     this.elapsed += dt;
 
+    if (isRespawning && this.tollPassRemaining > 0) {
+      this.tollPassRemaining = 0;
+      player.setTollPassActive(false);
+      this.emitHud();
+    } else if (this.tollPassRemaining > 0) {
+      this.tollPassRemaining = Math.max(0, this.tollPassRemaining - dt);
+      player.setTollPassActive(this.tollPassRemaining > 0 && !player.wreckedLocked);
+      this.tollPassEmitAccum += dt;
+      if (this.tollPassEmitAccum >= 0.1 || this.tollPassRemaining <= 0) {
+        this.tollPassEmitAccum = 0;
+        this.emitHud();
+      }
+    } else {
+      player.setTollPassActive(false);
+    }
+
+    if (this.armingItem !== null) {
+      const prevRemaining = this.armingRemaining;
+      this.armingRemaining = Math.max(0, this.armingRemaining - dt);
+      this.armingEmitAccum += dt;
+      if (
+        (this.armingRemaining > 0 && this.armingEmitAccum >= 0.05) ||
+        (prevRemaining > 0 && this.armingRemaining <= 0)
+      ) {
+        this.armingEmitAccum = 0;
+        this.emitHud();
+      }
+    }
+
+    const holdingItem = this.equippedItem !== null && this.ammo > 0;
     for (const c of this.crates) {
       if (!c.active) continue;
       c.coinGroup.rotation.y = this.elapsed * 1.15 + c.spinPhase;
       c.coinGroup.position.y = 1.08 + Math.sin(this.elapsed * 2.6 + c.spinPhase) * 0.14;
-      if (isRespawning) continue;
+      if (isRespawning || holdingItem) continue;
 
       const inRange =
         Math.abs(player.position.y - c.pos.y) < 1.8 &&
@@ -593,40 +759,107 @@ export class ItemManager {
     onCameraTrauma: (amount: number) => void,
   ): void {
     this.elapsed += dt;
+    this.soloScavengerActive =
+      player.passiveSkill === 'scavenger' && !player.passiveSuppressed;
+    this.soloItemDamageMult = this.soloScavengerActive ? 1.2 : 1.0;
 
-    // 1. Update & pickup Road Item Crates (first 8 active in Solo mode)
-    for (let i = 0; i < this.crates.length; i++) {
-      if (i >= SOLO_ACTIVE_CRATE_COUNT) continue;
-      const c = this.crates[i];
-      if (c.active) {
-        c.coinGroup.rotation.y = this.elapsed * 1.15 + c.spinPhase;
-        c.coinGroup.position.y = 1.08 + Math.sin(this.elapsed * 2.6 + c.spinPhase) * 0.14;
-        if (
-          Math.abs(player.position.y - c.pos.y) < 1.8 &&
-          Math.hypot(player.position.x - c.pos.x, player.position.z - c.pos.z) <
-            SIKE_KAR_RADIUS + 1.2
-        ) {
-          this.equippedItem = c.itemId;
-          this.ammo = ITEMS_CATALOG[c.itemId].maxAmmo;
-          c.active = false;
-          c.group.visible = false;
-          c.respawnTimer = 18.0;
-          this.sound.playPickup();
-          this.bus.emit('popup', {
-            text: `${ITEMS_CATALOG[c.itemId].name.toUpperCase()} ×${this.ammo}`,
-            tone: 'gold',
-          });
-          this.emitHud();
-        }
+    if (player.wreckedLocked && this.tollPassRemaining > 0) {
+      this.tollPassRemaining = 0;
+      player.setTollPassActive(false);
+      this.emitHud();
+    } else if (this.tollPassRemaining > 0) {
+      this.tollPassRemaining = Math.max(0, this.tollPassRemaining - dt);
+      player.setTollPassActive(this.tollPassRemaining > 0 && !player.wreckedLocked);
+      this.tollPassEmitAccum += dt;
+      if (this.tollPassEmitAccum >= 0.1 || this.tollPassRemaining <= 0) {
+        this.tollPassEmitAccum = 0;
+        this.emitHud();
+      }
+    } else {
+      player.setTollPassActive(false);
+    }
+
+    // 0. Solo mobile 1.0s item windup
+    if (this.armingItem !== null) {
+      if (player.wreckedLocked) {
+        this.cancelLocalArming('local');
       } else {
-        c.respawnTimer -= dt;
-        if (c.respawnTimer <= 0) {
-          const spot = ITEM_CRATE_SPOTS[Math.floor(Math.random() * ITEM_CRATE_SPOTS.length)];
-          c.pos.set(spot[0], 0, spot[1]);
-          c.group.position.copy(c.pos);
-          this.applyCrateVisual(c, this.rollRandomItemId());
-          c.active = true;
-          c.group.visible = true;
+        this.armingRemaining -= dt;
+        if (this.armingRemaining <= 0) {
+          const itemToFire = this.armingItem;
+          this.armingItem = null;
+          this.armingRemaining = 0;
+          this.armingEmitAccum = 0;
+          this.fx.cancelItemArming('local');
+          this.ammo = Math.max(0, this.ammo - 1);
+          if (this.ammo <= 0) {
+            this.equippedItem = null;
+            this.ammo = 0;
+          }
+          this.spawnItemDeployment(
+            itemToFire,
+            player.position.x,
+            player.position.y,
+            player.position.z,
+            player.yaw,
+            world,
+            police,
+            player,
+            onCameraTrauma,
+            true,
+            true,
+            this.soloScavengerActive,
+          );
+          this.emitHud();
+        } else {
+          this.armingEmitAccum += dt;
+          if (this.armingEmitAccum >= 0.05) {
+            this.armingEmitAccum = 0;
+            this.emitHud();
+          }
+        }
+      }
+    }
+
+    // 1. Update & pickup Road Item Crates (capped at SOLO_ACTIVE_CRATE_COUNT = 5, no overwrite)
+    const holdingItem = this.equippedItem !== null && this.ammo > 0;
+    for (const c of this.crates) {
+      if (!c.active) continue;
+      c.coinGroup.rotation.y = this.elapsed * 1.15 + c.spinPhase;
+      c.coinGroup.position.y = 1.08 + Math.sin(this.elapsed * 2.6 + c.spinPhase) * 0.14;
+      if (holdingItem || player.wreckedLocked) continue;
+
+      if (
+        Math.abs(player.position.y - c.pos.y) < 1.8 &&
+        Math.hypot(player.position.x - c.pos.x, player.position.z - c.pos.z) <
+          SIKE_KAR_RADIUS + 1.2
+      ) {
+        this.equippedItem = c.itemId;
+        this.ammo = ITEMS_CATALOG[c.itemId].maxAmmo;
+        c.active = false;
+        c.group.visible = false;
+        this.soloRespawnTimers.push(18.0);
+        this.sound.playPickup();
+        this.bus.emit('popup', {
+          text: `${ITEMS_CATALOG[c.itemId].name.toUpperCase()} READY`,
+          tone: 'gold',
+        });
+        this.emitHud();
+        break;
+      }
+    }
+
+    // Respawn consumed crates at a random currently inactive spot after 18s
+    for (let i = this.soloRespawnTimers.length - 1; i >= 0; i--) {
+      this.soloRespawnTimers[i] -= dt;
+      if (this.soloRespawnTimers[i] <= 0) {
+        this.soloRespawnTimers.splice(i, 1);
+        const inactive = this.crates.filter((c) => !c.active);
+        if (inactive.length > 0) {
+          const picked = inactive[Math.floor(Math.random() * inactive.length)];
+          this.applyCrateVisual(picked, this.rollRandomItemId());
+          picked.active = true;
+          picked.group.visible = true;
         }
       }
     }
@@ -646,10 +879,10 @@ export class ItemManager {
       s.life -= dt;
       let triggered = false;
       for (const cop of police.units) {
-        if (cop.destroyed) continue;
+        if (cop.destroyed || Math.abs(cop.pos.y - s.y) >= 1.6) continue;
         if (Math.hypot(cop.pos.x - s.x, cop.pos.z - s.z) < POLICE_RADIUS + 1.5) {
           if (!this.multiplayerMode) {
-            police.damageCop(cop, 100, onCameraTrauma);
+            police.damageCop(cop, 100 * this.soloItemDamageMult, onCameraTrauma);
           }
           triggered = true;
           break;
@@ -696,12 +929,12 @@ export class ItemManager {
 
       let hitCop = false;
       for (const cop of police.units) {
-        if (cop.destroyed) continue;
+        if (cop.destroyed || Math.abs(cop.pos.y - b.pos.y) >= 2.2) continue;
         if (Math.hypot(cop.pos.x - b.pos.x, cop.pos.z - b.pos.z) < POLICE_RADIUS + 0.95) {
           if (!this.multiplayerMode) {
             cop.stunTimer = Math.max(cop.stunTimer, 1.8);
             cop.speed *= 0.25;
-            police.damageCop(cop, 60, onCameraTrauma);
+            police.damageCop(cop, 60 * this.soloItemDamageMult, onCameraTrauma);
           }
           this.fx.spawnImpactBurst(b.pos, 16);
           hitCop = true;
@@ -738,6 +971,10 @@ export class ItemManager {
       name: meta ? meta.name : 'Empty',
       ammo: this.ammo,
       maxAmmo: meta ? meta.maxAmmo : 0,
+      armingRemaining: this.armingItem !== null ? Math.max(0, this.armingRemaining) : 0,
+      armingMax: this.armingItem !== null ? this.armingMax : SOLO_ITEM_WINDUP_SEC,
+      tollPassRemaining: this.tollPassRemaining,
+      tollPassMax: this.tollPassMax,
     };
     this.bus.emit('itemChanged', state);
   }

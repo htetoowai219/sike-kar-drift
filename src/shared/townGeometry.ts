@@ -58,6 +58,31 @@ export const ROAD_BLOCKER_HEIGHT = 12.0;
 export const ROAD_BLOCKER_DURATION_SEC = 5.0;
 export const ROAD_BLOCKER_MAX_ACTIVE = 12;
 
+export interface TollGateSpec {
+  x: number;
+  z: number;
+  spanAxis: 'x' | 'z';
+  phase: number;
+}
+
+export const TOLL_GATE_SPECS: readonly TollGateSpec[] = [
+  { x: 0, z: -72, spanAxis: 'x', phase: 0 },
+  { x: 0, z: 72, spanAxis: 'x', phase: 4.5 },
+  { x: -72, z: 0, spanAxis: 'z', phase: 2.2 },
+  { x: 72, z: 0, spanAxis: 'z', phase: 7.0 },
+  { x: -48, z: -72, spanAxis: 'x', phase: 5.5 },
+  { x: 48, z: 72, spanAxis: 'x', phase: 1.2 },
+  { x: -96, z: -48, spanAxis: 'x', phase: 8.4 },
+  { x: 96, z: 48, spanAxis: 'x', phase: 3.7 },
+  { x: -120, z: -96, spanAxis: 'z', phase: 6.1 },
+  { x: 120, z: 96, spanAxis: 'z', phase: 9.8 },
+  { x: 0, z: -120, spanAxis: 'x', phase: 10.5 },
+  { x: 0, z: 120, spanAxis: 'x', phase: 2.9 },
+] as const;
+
+export const TOLL_PASS_RADIUS = 24.0;
+export const TOLL_GATE_CYCLE_SEC = 13.0;
+
 /** Builds a jump-proof solid wall AABB centered at `(x, z)` spanning an avenue lane. */
 export function buildRoadBlockerAABB(
   x: number,
@@ -148,6 +173,69 @@ export function snapWorldPointToRoadBlocker(
     z: rz,
     spanAxis,
     aabb: buildRoadBlockerAABB(rx, rz, spanAxis),
+  };
+}
+
+/**
+ * Snaps an arbitrary world `(wx, wz)` point onto the nearest drivable avenue centerline,
+ * avoiding the central Golden Pagoda plaza and static landmark structures.
+ */
+export function snapWorldPointToRoad(wx: number, wz: number): { x: number; z: number } {
+  const safeX = Number.isFinite(wx) ? Math.max(-196, Math.min(196, wx)) : 0;
+  const safeZ = Number.isFinite(wz) ? Math.max(-196, Math.min(196, wz)) : 48;
+
+  let bestAx: number = AVENUE_COORDS[0];
+  let bestDx = Infinity;
+  for (const ax of AVENUE_COORDS) {
+    const d = Math.abs(safeX - ax);
+    if (d < bestDx) {
+      bestDx = d;
+      bestAx = ax;
+    }
+  }
+
+  let bestAz: number = AVENUE_COORDS[0];
+  let bestDz = Infinity;
+  for (const az of AVENUE_COORDS) {
+    const d = Math.abs(safeZ - az);
+    if (d < bestDz) {
+      bestDz = d;
+      bestAz = az;
+    }
+  }
+
+  let x: number;
+  let z: number;
+  if (bestDx <= bestDz) {
+    x = bestAx;
+    z = Math.max(-196, Math.min(196, safeZ));
+  } else {
+    z = bestAz;
+    x = Math.max(-196, Math.min(196, safeX));
+  }
+
+  // Keep clear of central Golden Pagoda monument (r = 14.2) by snapping to roundabout ring
+  if (Math.hypot(x, z) < 20.0) {
+    if (Math.abs(safeX) >= Math.abs(safeZ)) {
+      x = safeX >= 0 ? 22 : -22;
+      z = 0;
+    } else {
+      x = 0;
+      z = safeZ >= 0 ? 22 : -22;
+    }
+  }
+
+  // Keep clear of Police Station HQ at (0, -165) and Heritage Obelisk at (-158, 0)
+  if (Math.abs(x) < 15 && z < -152 && z > -176) {
+    z = -144;
+  }
+  if (Math.abs(z) < 6 && x < -150 && x > -166) {
+    x = -144;
+  }
+
+  return {
+    x: Math.round(x * 100) / 100,
+    z: Math.round(z * 100) / 100,
   };
 }
 

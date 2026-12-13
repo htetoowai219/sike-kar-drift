@@ -3,6 +3,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { ClientMessage } from '../src/shared/protocol.ts';
+import { GAME_VERSION } from '../src/shared/version.ts';
+import { MatchAnalyticsLogger } from './analytics.ts';
 import { RoomManager } from './roomManager.ts';
 
 const PORT = Number(process.env.PORT ?? 3001) || 3001;
@@ -25,7 +27,8 @@ const MIME_TYPES: Record<string, string> = {
   '.wasm': 'application/wasm',
 };
 
-const roomManager = new RoomManager();
+const analyticsLogger = new MatchAnalyticsLogger();
+const roomManager = new RoomManager(analyticsLogger);
 const socketLastSeen = new WeakMap<WebSocket, number>();
 
 function parseRequestUrl(req: http.IncomingMessage): URL | null {
@@ -51,6 +54,41 @@ function sendStaticFile(res: http.ServerResponse, filePath: string): void {
   stream.pipe(res);
 }
 
+function sendCorsJsonEndpoint(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  buildPayload: () => unknown,
+): void {
+  const corsHeaders: Record<string, string> = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Cache-Control': 'no-store',
+  };
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, corsHeaders);
+    res.end();
+    return;
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, {
+      ...corsHeaders,
+      'Content-Type': 'text/plain; charset=utf-8',
+    });
+    res.end('Method Not Allowed');
+    return;
+  }
+  res.writeHead(200, {
+    ...corsHeaders,
+    'Content-Type': 'application/json; charset=utf-8',
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  res.end(JSON.stringify(buildPayload()));
+}
+
 const server = http.createServer((req, res) => {
   const url = parseRequestUrl(req);
   if (!url) {
@@ -60,32 +98,17 @@ const server = http.createServer((req, res) => {
   }
 
   if (url.pathname === '/healthz') {
-    const corsHeaders: Record<string, string> = {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
-      'Cache-Control': 'no-store',
-    };
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204, corsHeaders);
-      res.end();
-      return;
-    }
-    res.writeHead(200, {
-      ...corsHeaders,
-      'Content-Type': 'application/json; charset=utf-8',
-    });
-    if (req.method === 'HEAD') {
-      res.end();
-      return;
-    }
-    res.end(
-      JSON.stringify({
-        ok: true,
-        rooms: roomManager.getRoomCount(),
-        uptimeSec: Math.round(process.uptime()),
-      }),
-    );
+    sendCorsJsonEndpoint(req, res, () => ({
+      ok: true,
+      rooms: roomManager.getRoomCount(),
+      uptimeSec: Math.round(process.uptime()),
+      version: GAME_VERSION,
+    }));
+    return;
+  }
+
+  if (url.pathname === '/analytics') {
+    sendCorsJsonEndpoint(req, res, () => analyticsLogger.getSummary());
     return;
   }
 
@@ -185,7 +208,12 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    if (!parsed || typeof parsed !== 'object' || typeof (parsed as { type?: unknown }).type !== 'string') {
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed) ||
+      typeof (parsed as { type?: unknown }).type !== 'string'
+    ) {
       if (ws.readyState === ws.OPEN) {
         ws.send(
           JSON.stringify({
@@ -240,5 +268,7 @@ process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[sike-kar-server] Listening on http://0.0.0.0:${PORT} (ws: /ws, health: /healthz)`);
+  console.log(
+    `[sike-kar-server] ${GAME_VERSION} listening on http://0.0.0.0:${PORT} (ws: /ws, health: /healthz, analytics: /analytics)`,
+  );
 });

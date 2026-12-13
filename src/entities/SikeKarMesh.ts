@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createPoliceCarMesh } from './PoliceCarMesh';
 
 function createLongyiTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
@@ -111,8 +112,15 @@ export class SikeKarMesh {
   private isInvisible = false;
   private isRespawning = false;
   private isSpawnProtected = false;
+  private isPoliceDisguised = false;
+  private isTollPassActive = false;
   private pulseClock = 0;
   private appliedOpacityFactor = 1;
+  private disguiseGroup: THREE.Group;
+  private disguiseWheels: THREE.Mesh[];
+  private disguiseRedBeacon: THREE.Mesh;
+  private disguiseBlueBeacon: THREE.Mesh;
+  private tollPassRing: THREE.Mesh;
   private rearWheel: THREE.Group;
   private sideWheel: THREE.Group;
   private crankGroup = new THREE.Group();
@@ -131,6 +139,8 @@ export class SikeKarMesh {
   private wheelAngle = 0;
   private crankAngle = 0;
   private bellRingTimer = 0;
+  private currentScale = 1.0;
+  private targetScale = 1.0;
 
   readonly wheelRadius = 0.42;
 
@@ -634,6 +644,30 @@ export class SikeKarMesh {
         skinMat,
       ),
     );
+
+    // 7. Toggleable Police Cruiser Disguise Mesh + Toll Pass VIP Ring
+    const copParts = createPoliceCarMesh();
+    this.disguiseGroup = copParts.mesh;
+    this.disguiseWheels = copParts.wheels;
+    this.disguiseRedBeacon = copParts.redBeacon;
+    this.disguiseBlueBeacon = copParts.blueBeacon;
+    this.disguiseGroup.visible = false;
+    this.root.add(this.disguiseGroup);
+
+    this.tollPassRing = new THREE.Mesh(
+      new THREE.RingGeometry(1.38, 1.62, 28),
+      new THREE.MeshBasicMaterial({
+        color: 0x22c55e,
+        transparent: true,
+        opacity: 0.72,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    this.tollPassRing.rotation.x = -Math.PI / 2;
+    this.tollPassRing.position.y = 0.08;
+    this.tollPassRing.visible = false;
+    this.root.add(this.tollPassRing);
   }
 
   setAccentColor(hex: number): void {
@@ -652,6 +686,23 @@ export class SikeKarMesh {
 
   setHasPassenger(hasPassenger: boolean): void {
     this.passengerRoot.visible = hasPassenger;
+  }
+
+  setScaleTarget(scale: number): void {
+    this.targetScale = Math.max(0.5, scale);
+  }
+
+  setPoliceDisguise(active: boolean): void {
+    if (this.isPoliceDisguised === active) return;
+    this.isPoliceDisguised = active;
+    this.tiltPivot.visible = !active;
+    this.disguiseGroup.visible = active;
+  }
+
+  setTollPassVisual(active: boolean): void {
+    if (this.isTollPassActive === active) return;
+    this.isTollPassActive = active;
+    this.tollPassRing.visible = active;
   }
 
   setStealthVisual(invisible: boolean): void {
@@ -714,6 +765,17 @@ export class SikeKarMesh {
     lateralG: number,
   ): void {
     this.pulseClock += dt;
+    if (Math.abs(this.currentScale - this.targetScale) > 0.002) {
+      this.currentScale = THREE.MathUtils.lerp(
+        this.currentScale,
+        this.targetScale,
+        Math.min(1, dt * 10),
+      );
+      this.root.scale.setScalar(this.currentScale);
+    } else if (this.currentScale !== this.targetScale) {
+      this.currentScale = this.targetScale;
+      this.root.scale.setScalar(this.currentScale);
+    }
     if (this.isSpawnProtected && !this.isInvisible && !this.isRespawning) {
       this.refreshOpacityFactor();
     }
@@ -763,6 +825,26 @@ export class SikeKarMesh {
       this.bellDome.position.y = 1.14 + Math.sin(this.bellRingTimer * 70) * 0.008;
     } else {
       this.bellDome.position.y = 1.14;
+    }
+
+    if (this.isPoliceDisguised) {
+      this.disguiseGroup.rotation.z = this.isRespawning ? -0.18 : -rollAngle * 0.55;
+      this.disguiseGroup.rotation.x = this.isRespawning ? 0.05 : pitchAngle * 0.65;
+      for (const w of this.disguiseWheels) {
+        w.rotation.x -= (forwardSpeed / 0.36) * dt;
+      }
+      const redBright = Math.floor(this.pulseClock * 7) % 2 === 0;
+      (this.disguiseRedBeacon.material as THREE.MeshStandardMaterial).emissiveIntensity = redBright
+        ? 2.4
+        : 0.15;
+      (this.disguiseBlueBeacon.material as THREE.MeshStandardMaterial).emissiveIntensity = redBright
+        ? 0.15
+        : 2.4;
+    }
+
+    if (this.isTollPassActive) {
+      const s = 1 + Math.sin(this.pulseClock * 7.5) * 0.08;
+      this.tollPassRing.scale.set(s, s, 1);
     }
   }
 }

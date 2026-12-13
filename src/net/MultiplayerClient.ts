@@ -30,12 +30,19 @@ export interface MultiplayerClientHandlers {
   onRaceState?: (raceState: RaceStateSnapshot) => void;
   onFareAssigned?: (msg: Extract<ServerMessage, { type: 'fare_assigned' }>) => void;
   onFareDelivered?: (msg: Extract<ServerMessage, { type: 'fare_delivered' }>) => void;
+  onFarePenalty?: (msg: Extract<ServerMessage, { type: 'fare_penalty' }>) => void;
   onCrateGranted?: (msg: Extract<ServerMessage, { type: 'crate_granted' }>) => void;
   onItemInventory?: (msg: Extract<ServerMessage, { type: 'item_inventory' }>) => void;
+  onItemArming?: (msg: Extract<ServerMessage, { type: 'item_arming' }>) => void;
+  onItemArmCancelled?: (msg: Extract<ServerMessage, { type: 'item_arm_cancelled' }>) => void;
   onItemUsed?: (msg: Extract<ServerMessage, { type: 'item_used' }>) => void;
   onSkillUsed?: (msg: Extract<ServerMessage, { type: 'skill_used' }>) => void;
+  onSkillStateSync?: (msg: Extract<ServerMessage, { type: 'skill_state_sync' }>) => void;
   onTarSpawned?: (msg: Extract<ServerMessage, { type: 'tar_spawned' }>) => void;
   onRoadBlockerSpawned?: (msg: Extract<ServerMessage, { type: 'road_blocker_spawned' }>) => void;
+  onTarBombSpawned?: (msg: Extract<ServerMessage, { type: 'tar_bomb_spawned' }>) => void;
+  onTarCleared?: (msg: Extract<ServerMessage, { type: 'tar_cleared' }>) => void;
+  onOilSlickSpawned?: (msg: Extract<ServerMessage, { type: 'oil_slick_spawned' }>) => void;
   onPlayerHit?: (msg: Extract<ServerMessage, { type: 'player_hit' }>) => void;
   onPlayerBusted?: (msg: Extract<ServerMessage, { type: 'player_busted' }>) => void;
   onPoliceEvent?: (msg: Extract<ServerMessage, { type: 'police_event' }>) => void;
@@ -185,8 +192,14 @@ export class MultiplayerClient {
     this.send({ type: 'pose', ...pose });
   }
 
-  claimPickup(slotId: 0 | 1): void {
-    this.send({ type: 'claim_pickup', slotId });
+  startPickupChannel(
+    target: { kind: 'slot'; slotId: 0 | 1 } | { kind: 'dropped'; droppedId: number },
+  ): void {
+    if (target.kind === 'slot') {
+      this.send({ type: 'start_pickup_channel', kind: 'slot', slotId: target.slotId });
+    } else {
+      this.send({ type: 'start_pickup_channel', kind: 'dropped', droppedId: target.droppedId });
+    }
   }
 
   completeDropoff(): void {
@@ -195,6 +208,10 @@ export class MultiplayerClient {
 
   claimCrate(crateId: number): void {
     this.send({ type: 'claim_crate', crateId });
+  }
+
+  sendScavengerCrateBreak(crateIndex: number): void {
+    this.send({ type: 'scavenger_crate_break', crateIndex });
   }
 
   useItem(x: number, y: number, z: number, yaw: number): void {
@@ -295,11 +312,20 @@ export class MultiplayerClient {
       case 'fare_delivered':
         this.handlers.onFareDelivered?.(msg);
         break;
+      case 'fare_penalty':
+        this.handlers.onFarePenalty?.(msg);
+        break;
       case 'crate_granted':
         this.handlers.onCrateGranted?.(msg);
         break;
       case 'item_inventory':
         this.handlers.onItemInventory?.(msg);
+        break;
+      case 'item_arming':
+        this.handlers.onItemArming?.(msg);
+        break;
+      case 'item_arm_cancelled':
+        this.handlers.onItemArmCancelled?.(msg);
         break;
       case 'item_used':
         this.handlers.onItemUsed?.(msg);
@@ -307,11 +333,23 @@ export class MultiplayerClient {
       case 'skill_used':
         this.handlers.onSkillUsed?.(msg);
         break;
+      case 'skill_state_sync':
+        this.handlers.onSkillStateSync?.(msg);
+        break;
       case 'tar_spawned':
         this.handlers.onTarSpawned?.(msg);
         break;
       case 'road_blocker_spawned':
         this.handlers.onRoadBlockerSpawned?.(msg);
+        break;
+      case 'tar_bomb_spawned':
+        this.handlers.onTarBombSpawned?.(msg);
+        break;
+      case 'tar_cleared':
+        this.handlers.onTarCleared?.(msg);
+        break;
+      case 'oil_slick_spawned':
+        this.handlers.onOilSlickSpawned?.(msg);
         break;
       case 'player_hit':
         this.handlers.onPlayerHit?.(msg);

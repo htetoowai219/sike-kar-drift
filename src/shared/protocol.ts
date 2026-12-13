@@ -6,13 +6,19 @@ export type MpSkillId =
   | 'tar'
   | 'invisible'
   | 'road_blocker'
+  | 'thingyan_splash'
+  | 'police_disguise'
+  | 'tar_bomb'
   | 'accelerate'
   | 'guardian'
   | 'godlike_drifter'
   | 'role_model'
   | 'brute'
-  | 'flash';
-export type MpItemId = 'spikes' | 'barrel' | 'jammer' | 'rocket';
+  | 'flash'
+  | 'street_smart'
+  | 'adrenaline'
+  | 'scavenger';
+export type MpItemId = 'spikes' | 'barrel' | 'jammer' | 'rocket' | 'oil_slick' | 'toll_pass';
 export type WreckReason = 'wrecked' | 'out_of_bounds' | 'busted';
 export type MatchEndReason = 'target_reached' | 'opponents_left';
 
@@ -26,12 +32,18 @@ export const MP_SKILL_IDS: readonly MpSkillId[] = [
   'tar',
   'invisible',
   'road_blocker',
+  'thingyan_splash',
+  'police_disguise',
+  'tar_bomb',
   'accelerate',
   'guardian',
   'godlike_drifter',
   'role_model',
   'brute',
   'flash',
+  'street_smart',
+  'adrenaline',
+  'scavenger',
 ] as const;
 
 export const MP_ITEM_IDS: readonly MpItemId[] = [
@@ -39,13 +51,17 @@ export const MP_ITEM_IDS: readonly MpItemId[] = [
   'barrel',
   'jammer',
   'rocket',
+  'oil_slick',
+  'toll_pass',
 ] as const;
 
 export const MP_ITEMS_MAX_AMMO: Record<MpItemId, number> = {
-  spikes: 2,
-  barrel: 3,
+  spikes: 1,
+  barrel: 1,
   jammer: 1,
   rocket: 1,
+  oil_slick: 1,
+  toll_pass: 1,
 };
 
 export const MAX_ROOM_PLAYERS = 4;
@@ -58,7 +74,20 @@ export const PROTOCOL_WORLD_HALF_SIZE = 216;
 export const MP_SHARED_PICKUP_COUNT = 2;
 export const MP_PICKUP_RESPAWN_MS = 2000;
 export const MP_CRATE_RESPAWN_MS = 18000;
+export const MP_ACTIVE_CRATE_COUNT = 6;
+export const MP_ITEM_WINDUP_MS = 1000;
+export const MP_PICKUP_CHANNEL_MS = 2000;
+export const MP_STREET_SMART_CHANNEL_MS = 1000;
+export const MP_STREET_SMART_PICKUP_RADIUS = 7.5;
+export const MP_SCAVENGER_CD_MS = 10000;
+export const MP_TOLL_PASS_MS = 10000;
+export const MP_SCAVENGER_TOLL_PASS_MS = 15000;
+export const MP_OIL_SLICK_DURATION_SEC = 16;
+export const MP_DROPPED_PASSENGER_TTL_MS = 30000;
+export const MP_HIT_IFRAME_MS = 750;
+export const MP_DEATHS_PER_FARE_PENALTY = 3;
 export const MP_RESPAWN_COOLDOWN_MS = 3000;
+export const MP_RESPAWN_MAX_SEC = 15;
 export const MP_SPAWN_PROTECTION_MS = 2500;
 export const MP_DROPOFF_BONUS_SCORE = 500;
 export const MP_DRIFT_SCORE_REPORT_MAX = 1500;
@@ -78,7 +107,12 @@ export type MpSkillAction =
   | 'tar_stop'
   | 'invisible'
   | 'road_blocker'
-  | 'apex_drifter';
+  | 'thingyan_splash'
+  | 'police_disguise'
+  | 'tar_bomb'
+  | 'apex_drifter'
+  | 'brute'
+  | 'guardian_detonate';
 
 export type HitSourceKind =
   | 'ram'
@@ -86,7 +120,10 @@ export type HitSourceKind =
   | 'spikes'
   | 'barrel'
   | 'jammer'
-  | 'boom';
+  | 'boom'
+  | 'guardian'
+  | 'thingyan_splash'
+  | 'oil_slick';
 
 export type PoliceEventKind = 'dispatched' | 'heat_up' | 'cop_juked' | 'cop_wrecked';
 
@@ -99,7 +136,12 @@ export const MP_SKILL_ACTIONS: readonly MpSkillAction[] = [
   'tar_stop',
   'invisible',
   'road_blocker',
+  'thingyan_splash',
+  'police_disguise',
+  'tar_bomb',
   'apex_drifter',
+  'brute',
+  'guardian_detonate',
 ] as const;
 
 export interface FareLandmark {
@@ -219,6 +261,9 @@ export interface PlayerPoseSample {
   invisible: boolean;
   respawning: boolean;
   protected: boolean;
+  bruteActive?: boolean;
+  policeDisguiseActive?: boolean;
+  tollPassActive?: boolean;
   bellSeq: number;
 }
 
@@ -226,6 +271,22 @@ export interface SharedPickupSlot {
   slotId: 0 | 1;
   spotIndex: number;
   active: boolean;
+}
+
+export interface DroppedPickupSlot {
+  droppedId: number;
+  x: number;
+  z: number;
+  dropoffSpotIndex: number;
+  expiresInMs: number;
+}
+
+export interface PickupChannelState {
+  targetKind: 'slot' | 'dropped';
+  targetId: number;
+  playerId: string | null;
+  progress: number;
+  contested: boolean;
 }
 
 export interface SharedCrateSlot {
@@ -246,7 +307,9 @@ export interface PlayerRaceState {
   respawning: boolean;
   respawnMsLeft: number;
   bustedProgress: number;
+  deathsTowardPenalty: number;
   roleModelWantedSec?: number;
+  guardianShield?: number;
 }
 
 export interface PoliceUnitSnapshot {
@@ -269,6 +332,8 @@ export interface RaceStateSnapshot {
   heatLevel: number;
   policeDispatchMsLeft: number;
   pickups: SharedPickupSlot[];
+  droppedPickups: DroppedPickupSlot[];
+  pickupChannels: PickupChannelState[];
   crates: SharedCrateSlot[];
   players: PlayerRaceState[];
 }
@@ -331,11 +396,25 @@ export type ClientMessage =
       slotId: 0 | 1;
     }
   | {
+      type: 'start_pickup_channel';
+      kind: 'slot';
+      slotId: 0 | 1;
+    }
+  | {
+      type: 'start_pickup_channel';
+      kind: 'dropped';
+      droppedId: number;
+    }
+  | {
       type: 'complete_dropoff';
     }
   | {
       type: 'claim_crate';
       crateId: number;
+    }
+  | {
+      type: 'scavenger_crate_break';
+      crateIndex: number;
     }
   | {
       type: 'use_item';
@@ -399,7 +478,7 @@ export type ServerMessage =
     } & RaceStateSnapshot)
   | {
       type: 'fare_assigned';
-      slotId: 0 | 1;
+      slotId: 0 | 1 | -1;
       pickupSpotIndex: number;
       dropoffSpotIndex: number;
       dropoffName: string;
@@ -412,6 +491,12 @@ export type ServerMessage =
       faresDone: number;
       faresRequired: number;
       bonusScore: number;
+    }
+  | {
+      type: 'fare_penalty';
+      playerId: string;
+      faresDone: number;
+      deathsReset: boolean;
     }
   | {
       type: 'crate_granted';
@@ -427,6 +512,16 @@ export type ServerMessage =
       maxAmmo: number;
     }
   | {
+      type: 'item_arming';
+      playerId: string;
+      itemId: MpItemId;
+      durationMs: number;
+    }
+  | {
+      type: 'item_arm_cancelled';
+      playerId: string;
+    }
+  | {
       type: 'item_used';
       playerId: string;
       itemId: MpItemId;
@@ -434,6 +529,13 @@ export type ServerMessage =
       y: number;
       z: number;
       yaw: number;
+    }
+  | {
+      type: 'skill_state_sync';
+      charges: number;
+      maxCharges: number;
+      cooldownMsLeft: number;
+      maxCooldownMs: number;
     }
   | {
       type: 'skill_used';
@@ -460,6 +562,32 @@ export type ServerMessage =
       durationSec: number;
     }
   | {
+      type: 'tar_bomb_spawned';
+      ownerId: string;
+      x: number;
+      z: number;
+      delaySec: number;
+      radius: number;
+      durationSec: number;
+    }
+  | {
+      type: 'tar_cleared';
+      x: number;
+      z: number;
+      yaw: number;
+      reach: number;
+      halfAngleRad: number;
+    }
+  | {
+      type: 'oil_slick_spawned';
+      ownerId: string;
+      x: number;
+      y?: number;
+      z: number;
+      radius: number;
+      durationSec: number;
+    }
+  | {
       type: 'player_hit';
       targetId: string;
       attackerId: string | null;
@@ -469,6 +597,7 @@ export type ServerMessage =
       impulseZ: number;
       stunSec: number;
       slowSec: number;
+      spinoutSec?: number;
       disableSkillSec?: number;
       label: string;
     }
@@ -595,8 +724,10 @@ export function pickConsistentDropoffIndex(
 
 export function rollMpItemId(randomFn: () => number = Math.random): MpItemId {
   const r = randomFn();
-  if (r < 0.14) return 'rocket';
-  if (r < 0.4) return 'jammer';
-  if (r < 0.7) return 'spikes';
-  return 'barrel';
+  if (r < 0.18) return 'spikes';
+  if (r < 0.36) return 'barrel';
+  if (r < 0.54) return 'jammer';
+  if (r < 0.72) return 'oil_slick';
+  if (r < 0.87) return 'toll_pass';
+  return 'rocket';
 }

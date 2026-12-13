@@ -11,6 +11,7 @@ import {
 import {
   RemoteNameplateData,
   RivalRadarMarker,
+  SIKE_KAR_RADIUS,
   WORLD_HALF_SIZE,
   normalizeAngle,
 } from '../types';
@@ -40,6 +41,9 @@ interface RemoteRival {
   invisible: boolean;
   respawning: boolean;
   protected: boolean;
+  bruteActive: boolean;
+  policeDisguiseActive: boolean;
+  tollPassActive: boolean;
   hasPassenger: boolean;
   lastBellSeq: number;
 }
@@ -49,6 +53,7 @@ export interface RivalColliderInfo {
   pos: THREE.Vector3;
   yaw: number;
   speed: number;
+  radius: number;
   respawning: boolean;
   protected: boolean;
   invisible: boolean;
@@ -124,6 +129,9 @@ export class RemotePlayerManager {
           invisible: false,
           respawning: false,
           protected: false,
+          bruteActive: false,
+          policeDisguiseActive: false,
+          tollPassActive: false,
           hasPassenger: false,
           lastBellSeq: 0,
         };
@@ -228,6 +236,9 @@ export class RemotePlayerManager {
       let invisible = rival.invisible;
       let respawning = rival.respawning;
       let spawnProtected = rival.protected;
+      let bruteActive = rival.bruteActive;
+      let policeDisguiseActive = rival.policeDisguiseActive;
+      let tollPassActive = rival.tollPassActive;
 
       if (buf.length >= 2 && buf[0].recvMs <= renderMs && renderMs <= buf[1].recvMs) {
         const a = buf[0];
@@ -246,6 +257,9 @@ export class RemotePlayerManager {
         invisible = b.sample.invisible;
         respawning = b.sample.respawning;
         spawnProtected = b.sample.protected;
+        bruteActive = Boolean(b.sample.bruteActive);
+        policeDisguiseActive = Boolean(b.sample.policeDisguiseActive);
+        tollPassActive = Boolean(b.sample.tollPassActive);
       } else {
         const latest = buf[buf.length - 1];
         const s = latest.sample;
@@ -271,6 +285,9 @@ export class RemotePlayerManager {
         invisible = s.invisible;
         respawning = s.respawning;
         spawnProtected = s.protected;
+        bruteActive = Boolean(s.bruteActive);
+        policeDisguiseActive = Boolean(s.policeDisguiseActive);
+        tollPassActive = Boolean(s.tollPassActive);
       }
 
       rival.pos.set(x, y, z);
@@ -284,7 +301,13 @@ export class RemotePlayerManager {
       }
       rival.respawning = respawning;
       rival.protected = spawnProtected;
+      rival.bruteActive = bruteActive && !respawning;
+      rival.policeDisguiseActive = policeDisguiseActive && !respawning && !invisible;
+      rival.tollPassActive = tollPassActive && !respawning;
       rival.mesh.setRespawnState(respawning, spawnProtected);
+      rival.mesh.setScaleTarget(rival.bruteActive ? 1.45 : 1.0);
+      rival.mesh.setPoliceDisguise(rival.policeDisguiseActive);
+      rival.mesh.setTollPassVisual(rival.tollPassActive && !invisible);
 
       rival.mesh.root.position.copy(rival.pos);
       rival.mesh.root.rotation.y = rival.yaw;
@@ -300,6 +323,7 @@ export class RemotePlayerManager {
         pos: rival.pos,
         yaw: rival.yaw,
         speed: rival.speed,
+        radius: SIKE_KAR_RADIUS * (rival.bruteActive ? 1.45 : 1.0),
         respawning: rival.respawning,
         protected: rival.protected,
         invisible: rival.invisible,
@@ -333,7 +357,17 @@ export class RemotePlayerManager {
         z: rival.pos.z,
         yaw: rival.yaw,
         colorCss: rival.colorCss,
+        disguisedAsPolice: rival.policeDisguiseActive,
       });
+    }
+    return out;
+  }
+
+  getTollPassHolders(): { x: number; z: number }[] {
+    const out: { x: number; z: number }[] = [];
+    for (const rival of this.rivals.values()) {
+      if (!rival.tollPassActive || rival.respawning) continue;
+      out.push({ x: rival.pos.x, z: rival.pos.z });
     }
     return out;
   }
@@ -346,7 +380,7 @@ export class RemotePlayerManager {
   ): RemoteNameplateData[] {
     const plates: RemoteNameplateData[] = [];
     for (const rival of this.rivals.values()) {
-      if (rival.invisible) continue;
+      if (rival.invisible || rival.policeDisguiseActive) continue;
       const dist = Math.hypot(rival.pos.x - localPos.x, rival.pos.z - localPos.z);
       if (dist > NAMEPLATE_MAX_DIST) continue;
 

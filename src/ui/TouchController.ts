@@ -243,10 +243,16 @@ export class TouchController {
     }
 
     this.joyDriftBtn.classList.toggle('is-accel-drift', this.accelEquipped);
-    this.joyDriftLabel.textContent = this.accelEquipped ? 'ACCEL + DRIFT' : 'DRIFT';
+    this.joyDriftLabel.textContent = this.accelEquipped ? 'ACCEL' : 'DRIFT';
+    for (const micro of this.buttonsLayout.querySelectorAll<HTMLElement>('.t-drift-micro')) {
+      micro.textContent = this.accelEquipped ? 'ACCEL' : 'DRIFT';
+    }
     this.syncAccelPadLayout();
 
     const isJammed = skill.disabledRemaining > 0;
+    const isGuardian = skill.skillId === 'guardian';
+    const guardianReady = isGuardian && !isJammed && Boolean(skill.guardianDetonateReady);
+    const isGuardianCharging = isGuardian && !isJammed && !guardianReady;
     const isLive =
       !isJammed &&
       (skill.activeRemaining > 0 ||
@@ -310,6 +316,20 @@ export class TouchController {
           isZeroChargeCd && skill.maxCooldown > 0
             ? Math.min(1, skill.cooldownRemaining / skill.maxCooldown) * 100
             : 0;
+      } else if (isGuardian) {
+        if (skill.shield >= 25) {
+          timer.textContent = 'BLAST';
+          timer.classList.remove('hidden', 'is-jammed', 'is-passive-badge', 'is-alert');
+          timer.classList.add('is-live');
+        } else if (guardianReady) {
+          timer.textContent = 'DET';
+          timer.classList.remove('hidden', 'is-jammed', 'is-passive-badge', 'is-alert');
+          timer.classList.add('is-live');
+        } else {
+          timer.textContent = `${Math.floor(skill.shield)}/25`;
+          timer.classList.remove('hidden', 'is-live', 'is-jammed', 'is-passive-badge', 'is-alert');
+          pct = Math.max(0, Math.min(100, (1 - Math.min(10, skill.shield) / 10) * 100));
+        }
       } else if (skill.targetingActive) {
         timer.textContent = 'AIM';
         timer.classList.remove('hidden', 'is-jammed', 'is-passive-badge', 'is-alert');
@@ -336,7 +356,7 @@ export class TouchController {
       btn.classList.toggle('is-passive', skill.isPassive);
       btn.classList.toggle('is-passive-alert', passiveAlert);
       btn.classList.toggle('is-jammed', isJammed);
-      btn.classList.toggle('on-cooldown', isZeroChargeCd);
+      btn.classList.toggle('on-cooldown', isZeroChargeCd || isGuardianCharging);
       btn.classList.toggle('is-recharging', isRechargingPartial);
       btn.classList.toggle('is-active', isLive);
       btn.classList.toggle('hl-rammed-boost', !isJammed && skill.highlight === 'rammed_boost');
@@ -347,6 +367,7 @@ export class TouchController {
   updateItemState(item: ItemHudState): void {
     this.currentItemAmmo = item.itemId ? item.ammo : 0;
     const hasItem = Boolean(item.itemId && item.ammo > 0);
+    const isArming = hasItem && item.armingRemaining > 0;
 
     for (const btn of [this.joyItemBtn, this.btnItemBtn]) {
       btn.dataset.item = hasItem && item.itemId ? item.itemId : '';
@@ -356,6 +377,7 @@ export class TouchController {
 
       btn.classList.toggle('disabled', !hasItem);
       btn.classList.toggle('has-item', hasItem);
+      btn.classList.toggle('is-arming', isArming);
 
       if (hasItem && item.itemId) {
         if (img.getAttribute('src') !== item.icon) {
@@ -363,7 +385,7 @@ export class TouchController {
         }
         img.classList.remove('hidden');
         empty.classList.add('hidden');
-        tag.textContent = `×${item.ammo}`;
+        tag.textContent = isArming ? `${item.armingRemaining.toFixed(1)}s` : `×${item.ammo}`;
         tag.classList.remove('hidden');
       } else {
         img.classList.add('hidden');

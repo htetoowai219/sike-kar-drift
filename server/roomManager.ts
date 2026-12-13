@@ -9,23 +9,33 @@ import {
   LobbyPlayerState,
   MAX_ROOM_PLAYERS,
   MIN_START_PLAYERS,
+  MP_ACTIVE_CRATE_COUNT,
   MP_CRATE_RESPAWN_MS,
+  MP_DEATHS_PER_FARE_PENALTY,
   MP_DRIFT_SCORE_REPORT_MAX,
   MP_DROPOFF_BONUS_SCORE,
+  MP_DROPPED_PASSENGER_TTL_MS,
   MP_ITEMS_MAX_AMMO,
+  MP_ITEM_WINDUP_MS,
+  MP_PICKUP_CHANNEL_MS,
   MP_PICKUP_RESPAWN_MS,
   MP_POLICE_DISPATCH_DELAY_MS,
-  MP_RESPAWN_COOLDOWN_MS,
+  MP_RESPAWN_MAX_SEC,
   MP_RESPAWN_POINTS,
+  MP_SCAVENGER_CD_MS,
   MP_SHARED_PICKUP_COUNT,
   MP_SPAWN_POINTS,
   MP_SPAWN_PROTECTION_MS,
+  MP_STREET_SMART_CHANNEL_MS,
+  MP_STREET_SMART_PICKUP_RADIUS,
+  DroppedPickupSlot,
   MatchEndReason,
   MatchStanding,
   MpItemId,
   MpSkillId,
   POSE_BROADCAST_INTERVAL_MS,
   PROTOCOL_WORLD_HALF_SIZE,
+  PickupChannelState,
   PlayerPoseSample,
   PlayerRaceState,
   PoliceUnitSnapshot,
@@ -52,19 +62,28 @@ import {
   rollMpItemId,
   sanitizeDisplayName,
 } from '../src/shared/protocol.ts';
+import { getTownSurfaceHeight, snapWorldPointToRoad } from '../src/shared/townGeometry.ts';
+import type { MpDeathSource } from '../src/shared/version.ts';
+import { MatchAnalyticsLogger, type MatchPlayerAnalytics } from './analytics.ts';
 import { PoliceRoomSim, PoliceSimCallbacks, SimPlayerInput } from './policeSim.ts';
 
 const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MATCH_TICK_INTERVAL_MS = 250;
 const RACE_PERIODIC_SYNC_MS = 1000;
 const CLAIM_PICKUP_TOLERANCE_SQ = 14 * 14;
+const PICKUP_CHANNEL_RADIUS = 5.5;
 const COMPLETE_DROPOFF_TOLERANCE_SQ = 15 * 15;
 const CLAIM_CRATE_TOLERANCE_SQ = 12 * 12;
 
 interface CarriedFareState {
-  slotId: 0 | 1;
+  slotId: 0 | 1 | -1;
   pickupSpotIndex: number;
   dropoffSpotIndex: number;
+}
+
+interface ArmingItemState {
+  itemId: MpItemId;
+  fireAt: number;
 }
 
 interface MemberRaceData {
@@ -73,8 +92,15 @@ interface MemberRaceData {
   carriedFare: CarriedFareState | null;
   equippedItem: MpItemId | null;
   ammo: number;
+  armingItem: ArmingItemState | null;
+  deathsTowardPenalty: number;
+  deathsTotal: number;
+  deathsBySource: Partial<Record<MpDeathSource, number>>;
+  lastDamageSource: MpDeathSource | null;
+  lastDamageAt: number;
   respawningUntil: number;
   protectedUntil: number;
+  scavengerReadyAt: number;
 }
 
 interface RoomMember {
@@ -94,20 +120,40 @@ interface ServerPickupSlot {
   claimerZ: number | null;
 }
 
+interface ServerDroppedPickup {
+  droppedId: number;
+  x: number;
+  z: number;
+  dropoffSpotIndex: number;
+  expiresAt: number;
+}
+
+interface ServerPickupChannel {
+  targetKind: 'slot' | 'dropped';
+  targetId: number;
+  playerId: string;
+  startedAt: number;
+}
+
 interface ServerCrateSlot {
   crateId: number;
   x: number;
   z: number;
   itemId: MpItemId;
   active: boolean;
-  respawnAt: number;
 }
 
 interface MatchState {
   startedAt: number;
   lastSimStepAt: number;
   pickups: ServerPickupSlot[];
+  droppedPickups: ServerDroppedPickup[];
+  nextDroppedId: number;
+  pickupChannels: Map<string, ServerPickupChannel>;
+  lastChannelSyncAt: number;
+  lastAnyChannelOrContest: boolean;
   crates: ServerCrateSlot[];
+  crateRespawnQueue: number[];
   policeSim: PoliceRoomSim;
   matchTimer: ReturnType<typeof setInterval> | null;
   lastPeriodicSyncAt: number;
@@ -115,6 +161,8 @@ interface MatchState {
   lastAnyRoleModelWanted: boolean;
   lastScoreReportAt: Map<string, number>;
   departedStandings: Omit<MatchStanding, 'rank'>[];
+  peakHeat: number;
+  departedAnalytics: MatchPlayerAnalytics[];
 }
 
 interface RoomRecord {
@@ -134,14 +182,26 @@ function createInitialMemberRace(): MemberRaceData {
     carriedFare: null,
     equippedItem: null,
     ammo: 0,
+    armingItem: null,
+    deathsTowardPenalty: 0,
+    deathsTotal: 0,
+    deathsBySource: {},
+    lastDamageSource: null,
+    lastDamageAt: 0,
     respawningUntil: 0,
     protectedUntil: 0,
+    scavengerReadyAt: 0,
   };
 }
 
 export class RoomManager {
   private readonly rooms = new Map<string, RoomRecord>();
   private readonly socketMembership = new Map<WebSocket, { roomCode: string; playerId: string }>();
+  private readonly analyticsLogger: MatchAnalyticsLogger;
+
+  constructor(analyticsLogger?: MatchAnalyticsLogger) {
+    this.analyticsLogger = analyticsLogger ?? new MatchAnalyticsLogger();
+  }
 
   getRoomCount(): number {
     return this.rooms.size;
@@ -168,13 +228,23 @@ export class RoomManager {
         this.handlePose(ws, msg);
         break;
       case 'claim_pickup':
-        this.handleClaimPickup(ws, msg.slotId);
+        this.handleStartPickupChannel(ws, {
+          type: 'start_pickup_channel',
+          kind: 'slot',
+          slotId: msg.slotId,
+        });
+        break;
+      case 'start_pickup_channel':
+        this.handleStartPickupChannel(ws, msg);
         break;
       case 'complete_dropoff':
         this.handleCompleteDropoff(ws);
         break;
       case 'claim_crate':
         this.handleClaimCrate(ws, msg.crateId);
+        break;
+      case 'scavenger_crate_break':
+        this.handleScavengerCrateBreak(ws, msg.crateIndex);
         break;
       case 'use_item':
         this.handleUseItem(ws, msg);
@@ -473,6 +543,10 @@ export class RoomManager {
 
     this.stopRoomTimers(room);
     const matchState = this.createInitialMatchState(now);
+    matchState.policeSim.initPlayerSkillTracks(
+      room.members.map((m) => ({ id: m.id, skillId: m.state.skillId })),
+      now,
+    );
     room.matchState = matchState;
 
     room.tickTimer = setInterval(() => {
@@ -507,11 +581,17 @@ export class RoomManager {
         member.pose.speed = 0;
         member.pose.protected = false;
         member.pose.invisible = false;
+        member.pose.bruteActive = false;
+        member.pose.policeDisguiseActive = false;
+        member.pose.tollPassActive = false;
       } else {
         sanitized.respawning = true;
         sanitized.speed = 0;
         sanitized.protected = false;
         sanitized.invisible = false;
+        sanitized.bruteActive = false;
+        sanitized.policeDisguiseActive = false;
+        sanitized.tollPassActive = false;
         member.pose = sanitized;
       }
       return;
@@ -522,54 +602,323 @@ export class RoomManager {
     } else {
       sanitized.protected = false;
     }
+    if (room.matchState) {
+      sanitized.bruteActive = room.matchState.policeSim.isBruteActive(member.id, now);
+      sanitized.invisible = room.matchState.policeSim.isInvisible(member.id, now);
+      sanitized.policeDisguiseActive = room.matchState.policeSim.isPoliceDisguised(member.id, now);
+      sanitized.tollPassActive = room.matchState.policeSim.isTollPassActive(member.id, now);
+    } else {
+      sanitized.bruteActive = false;
+      sanitized.invisible = false;
+      sanitized.policeDisguiseActive = false;
+      sanitized.tollPassActive = false;
+    }
     member.pose = sanitized;
   }
 
-  private handleClaimPickup(ws: WebSocket, slotIdRaw: unknown): void {
+  private getMemberPickupRadius(room: RoomRecord, m: RoomMember, now: number): number {
+    const isStreetSmart =
+      m.state.skillId === 'street_smart' &&
+      !(room.matchState?.policeSim.isEmpSuppressed(m.id, now) ?? false);
+    return isStreetSmart ? MP_STREET_SMART_PICKUP_RADIUS : PICKUP_CHANNEL_RADIUS;
+  }
+
+  private getMemberChannelDurationMs(room: RoomRecord, playerId: string, now: number): number {
+    const member = room.members.find((m) => m.id === playerId);
+    const isStreetSmart =
+      member?.state.skillId === 'street_smart' &&
+      !(room.matchState?.policeSim.isEmpSuppressed(playerId, now) ?? false);
+    return isStreetSmart ? MP_STREET_SMART_CHANNEL_MS : MP_PICKUP_CHANNEL_MS;
+  }
+
+  private getEligiblePlayersAtPickup(
+    room: RoomRecord,
+    tx: number,
+    tz: number,
+    now: number,
+  ): RoomMember[] {
+    const out: RoomMember[] = [];
+    for (const m of room.members) {
+      if (m.race.respawningUntil > now || m.race.carriedFare || !m.pose) continue;
+      if (m.pose.y >= 1.5) continue;
+      const r = this.getMemberPickupRadius(room, m, now);
+      const dx = m.pose.x - tx;
+      const dz = m.pose.z - tz;
+      if (dx * dx + dz * dz <= r * r) {
+        out.push(m);
+      }
+    }
+    return out;
+  }
+
+  private handleStartPickupChannel(
+    ws: WebSocket,
+    msg: Extract<ClientMessage, { type: 'start_pickup_channel' }>,
+  ): void {
     const context = this.getMemberContext(ws);
     if (!context) return;
     const { room, member } = context;
     if (room.phase !== 'playing' || !room.matchState) return;
-    if (slotIdRaw !== 0 && slotIdRaw !== 1) return;
 
     const now = Date.now();
     if (member.race.respawningUntil > now || member.race.carriedFare || !member.pose) return;
 
-    const slot = room.matchState.pickups[slotIdRaw];
-    if (!slot || !slot.active) return;
+    let tx = 0;
+    let tz = 0;
+    let targetKind: 'slot' | 'dropped';
+    let targetId: number;
 
-    const spot = FARE_SPOTS[slot.spotIndex];
-    if (!spot) return;
+    if (msg.kind === 'slot') {
+      if (msg.slotId !== 0 && msg.slotId !== 1) return;
+      const slot = room.matchState.pickups[msg.slotId];
+      if (!slot || !slot.active) return;
+      const spot = FARE_SPOTS[slot.spotIndex];
+      if (!spot) return;
+      tx = spot.x;
+      tz = spot.z;
+      targetKind = 'slot';
+      targetId = slot.slotId;
+    } else if (msg.kind === 'dropped') {
+      if (typeof msg.droppedId !== 'number' || !Number.isInteger(msg.droppedId)) return;
+      const dropped = room.matchState.droppedPickups.find(
+        (d) => d.droppedId === msg.droppedId && d.expiresAt > now,
+      );
+      if (!dropped) return;
+      tx = dropped.x;
+      tz = dropped.z;
+      targetKind = 'dropped';
+      targetId = dropped.droppedId;
+    } else {
+      return;
+    }
 
-    const dx = member.pose.x - spot.x;
-    const dz = member.pose.z - spot.z;
+    const dx = member.pose.x - tx;
+    const dz = member.pose.z - tz;
     if (dx * dx + dz * dz > CLAIM_PICKUP_TOLERANCE_SQ) return;
 
-    slot.active = false;
-    slot.respawnAt = now + MP_PICKUP_RESPAWN_MS;
-    slot.claimerX = member.pose.x;
-    slot.claimerZ = member.pose.z;
+    const eligible = this.getEligiblePlayersAtPickup(room, tx, tz, now);
+    const key = `${targetKind}:${targetId}`;
+    if (eligible.length >= 2) {
+      room.matchState.pickupChannels.delete(key);
+      this.broadcastRaceState(room, now);
+      return;
+    }
+    if (!eligible.some((m) => m.id === member.id)) return;
 
-    const dropoffSpotIndex = pickConsistentDropoffIndex(spot.index);
-    const dropoff = FARE_SPOTS[dropoffSpotIndex] ?? FARE_SPOTS[0];
-    member.race.carriedFare = {
-      slotId: slot.slotId,
-      pickupSpotIndex: spot.index,
-      dropoffSpotIndex: dropoff.index,
-    };
+    // Remove any other channel owned by this member first
+    for (const [k, ch] of room.matchState.pickupChannels.entries()) {
+      if (ch.playerId === member.id && k !== key) {
+        room.matchState.pickupChannels.delete(k);
+      }
+    }
 
-    this.send(member.ws, {
-      type: 'fare_assigned',
-      slotId: slot.slotId,
-      pickupSpotIndex: spot.index,
-      dropoffSpotIndex: dropoff.index,
-      dropoffName: dropoff.name,
-      x: dropoff.x,
-      z: dropoff.z,
-      routeMeters: manhattanRouteMeters(spot.x, spot.z, dropoff.x, dropoff.z),
+    if (!room.matchState.pickupChannels.has(key)) {
+      room.matchState.pickupChannels.set(key, {
+        targetKind,
+        targetId,
+        playerId: member.id,
+        startedAt: now,
+      });
+      this.broadcastRaceState(room, now);
+    }
+  }
+
+  private stepPickupChannelsAndDrops(room: RoomRecord, now: number): void {
+    const match = room.matchState;
+    if (!match) return;
+
+    let dirty = false;
+
+    // 1. Expire unclaimed dropped passengers after 30s
+    for (let i = match.droppedPickups.length - 1; i >= 0; i--) {
+      if (now >= match.droppedPickups[i].expiresAt) {
+        const expired = match.droppedPickups[i];
+        match.pickupChannels.delete(`dropped:${expired.droppedId}`);
+        match.droppedPickups.splice(i, 1);
+        dirty = true;
+      }
+    }
+
+    let anyActiveOrContested = false;
+
+    // 2. Evaluate landmark pickup slots
+    for (const slot of match.pickups) {
+      const key = `slot:${slot.slotId}`;
+      if (!slot.active) {
+        if (match.pickupChannels.delete(key)) dirty = true;
+        continue;
+      }
+      const spot = FARE_SPOTS[slot.spotIndex];
+      if (!spot) continue;
+      const eligible = this.getEligiblePlayersAtPickup(room, spot.x, spot.z, now);
+      if (eligible.length >= 2) {
+        anyActiveOrContested = true;
+        if (match.pickupChannels.delete(key)) dirty = true;
+        continue;
+      }
+      const ch = match.pickupChannels.get(key);
+      if (!ch) continue;
+      const channeler = eligible.find((m) => m.id === ch.playerId);
+      if (!channeler) {
+        match.pickupChannels.delete(key);
+        dirty = true;
+        continue;
+      }
+      anyActiveOrContested = true;
+      const slotChannelMs = this.getMemberChannelDurationMs(room, ch.playerId, now);
+      if (now - ch.startedAt >= slotChannelMs) {
+        match.pickupChannels.delete(key);
+        slot.active = false;
+        slot.respawnAt = now + MP_PICKUP_RESPAWN_MS;
+        slot.claimerX = channeler.pose!.x;
+        slot.claimerZ = channeler.pose!.z;
+
+        const dropoffSpotIndex = pickConsistentDropoffIndex(spot.index);
+        const dropoff = FARE_SPOTS[dropoffSpotIndex] ?? FARE_SPOTS[0];
+        channeler.race.carriedFare = {
+          slotId: slot.slotId,
+          pickupSpotIndex: spot.index,
+          dropoffSpotIndex: dropoff.index,
+        };
+        this.send(channeler.ws, {
+          type: 'fare_assigned',
+          slotId: slot.slotId,
+          pickupSpotIndex: spot.index,
+          dropoffSpotIndex: dropoff.index,
+          dropoffName: dropoff.name,
+          x: dropoff.x,
+          z: dropoff.z,
+          routeMeters: manhattanRouteMeters(spot.x, spot.z, dropoff.x, dropoff.z),
+        });
+        dirty = true;
+      }
+    }
+
+    // 3. Evaluate dropped road passengers
+    for (let i = match.droppedPickups.length - 1; i >= 0; i--) {
+      const dropped = match.droppedPickups[i];
+      const key = `dropped:${dropped.droppedId}`;
+      const eligible = this.getEligiblePlayersAtPickup(room, dropped.x, dropped.z, now);
+      if (eligible.length >= 2) {
+        anyActiveOrContested = true;
+        if (match.pickupChannels.delete(key)) dirty = true;
+        continue;
+      }
+      const ch = match.pickupChannels.get(key);
+      if (!ch) continue;
+      const channeler = eligible.find((m) => m.id === ch.playerId);
+      if (!channeler) {
+        match.pickupChannels.delete(key);
+        dirty = true;
+        continue;
+      }
+      anyActiveOrContested = true;
+      const slotChannelMs = this.getMemberChannelDurationMs(room, ch.playerId, now);
+      if (now - ch.startedAt >= slotChannelMs) {
+        match.pickupChannels.delete(key);
+        match.droppedPickups.splice(i, 1);
+
+        const dropoff = FARE_SPOTS[dropped.dropoffSpotIndex] ?? FARE_SPOTS[0];
+        channeler.race.carriedFare = {
+          slotId: -1,
+          pickupSpotIndex: -1,
+          dropoffSpotIndex: dropoff.index,
+        };
+        this.send(channeler.ws, {
+          type: 'fare_assigned',
+          slotId: -1,
+          pickupSpotIndex: -1,
+          dropoffSpotIndex: dropoff.index,
+          dropoffName: dropoff.name,
+          x: dropoff.x,
+          z: dropoff.z,
+          routeMeters: manhattanRouteMeters(dropped.x, dropped.z, dropoff.x, dropoff.z),
+        });
+        dirty = true;
+      }
+    }
+
+    const contestStateChanged = anyActiveOrContested !== match.lastAnyChannelOrContest;
+    match.lastAnyChannelOrContest = anyActiveOrContested;
+    if (
+      dirty ||
+      contestStateChanged ||
+      (anyActiveOrContested && now - match.lastChannelSyncAt >= 100)
+    ) {
+      match.lastChannelSyncAt = now;
+      this.broadcastRaceState(room, now);
+    }
+  }
+
+  private spawnDroppedPassengerIfCarrying(
+    room: RoomRecord,
+    member: RoomMember,
+    now: number,
+  ): void {
+    const match = room.matchState;
+    if (!match || !member.race.carriedFare || !member.pose) return;
+    const snapped = snapWorldPointToRoad(member.pose.x, member.pose.z);
+    match.droppedPickups.push({
+      droppedId: match.nextDroppedId++,
+      x: snapped.x,
+      z: snapped.z,
+      dropoffSpotIndex: member.race.carriedFare.dropoffSpotIndex,
+      expiresAt: now + MP_DROPPED_PASSENGER_TTL_MS,
     });
+    member.race.carriedFare = null;
+  }
 
-    this.broadcastRaceState(room, now);
+  private clearMemberPickupChannels(room: RoomRecord, playerId: string): void {
+    const match = room.matchState;
+    if (!match) return;
+    for (const [k, ch] of match.pickupChannels.entries()) {
+      if (ch.playerId === playerId) {
+        match.pickupChannels.delete(k);
+      }
+    }
+  }
+
+  private applyMemberDeath(
+    room: RoomRecord,
+    member: RoomMember,
+    now: number,
+    deathSource: MpDeathSource,
+  ): void {
+    this.cancelMemberArming(room, member);
+    this.spawnDroppedPassengerIfCarrying(room, member, now);
+    this.clearMemberPickupChannels(room, member.id);
+
+    member.race.deathsTotal += 1;
+    member.race.deathsBySource[deathSource] = (member.race.deathsBySource[deathSource] ?? 0) + 1;
+    member.race.lastDamageSource = null;
+    member.race.lastDamageAt = 0;
+
+    member.race.deathsTowardPenalty += 1;
+    if (member.race.deathsTowardPenalty >= MP_DEATHS_PER_FARE_PENALTY) {
+      member.race.deathsTowardPenalty = 0;
+      member.race.faresDone = Math.max(0, member.race.faresDone - 1);
+      this.broadcast(room, {
+        type: 'fare_penalty',
+        playerId: member.id,
+        faresDone: member.race.faresDone,
+        deathsReset: true,
+      });
+    }
+
+    const stepSec = room.fareTarget <= 5 ? 4 : 2;
+    const respawnSec = Math.min(MP_RESPAWN_MAX_SEC, 3 + member.race.faresDone * stepSec);
+    member.race.respawningUntil = now + respawnSec * 1000;
+    member.race.protectedUntil = 0;
+    member.race.scavengerReadyAt = 0;
+    if (member.pose) {
+      member.pose.respawning = true;
+      member.pose.speed = 0;
+      member.pose.invisible = false;
+      member.pose.protected = false;
+      member.pose.bruteActive = false;
+      member.pose.policeDisguiseActive = false;
+      member.pose.tollPassActive = false;
+    }
   }
 
   private handleCompleteDropoff(ws: WebSocket): void {
@@ -591,6 +940,18 @@ export class RoomManager {
     member.race.carriedFare = null;
     member.race.faresDone += 1;
     member.race.score += MP_DROPOFF_BONUS_SCORE;
+    room.matchState.policeSim.applyFareCooldownReduction(member.id, member.state.skillId, now);
+    const skillSync = room.matchState.policeSim.getAuthoritativeSkillSync(
+      member.id,
+      member.state.skillId,
+      now,
+    );
+    if (skillSync.maxCharges > 0) {
+      this.send(member.ws, {
+        type: 'skill_state_sync',
+        ...skillSync,
+      });
+    }
 
     const nowTotalFares = room.members.reduce((sum, m) => sum + m.race.faresDone, 0);
     const nextHeat = Math.min(5, 1 + nowTotalFares);
@@ -628,6 +989,8 @@ export class RoomManager {
 
     const now = Date.now();
     if (member.race.respawningUntil > now || !member.pose) return;
+    // No auto-overwrite while holding an item
+    if (member.race.equippedItem !== null && member.race.ammo > 0) return;
 
     const crate = room.matchState.crates[crateIdRaw];
     if (!crate || !crate.active) return;
@@ -637,7 +1000,7 @@ export class RoomManager {
     if (dx * dx + dz * dz > CLAIM_CRATE_TOLERANCE_SQ) return;
 
     crate.active = false;
-    crate.respawnAt = now + MP_CRATE_RESPAWN_MS;
+    room.matchState.crateRespawnQueue.push(now + MP_CRATE_RESPAWN_MS);
 
     const maxAmmo = MP_ITEMS_MAX_AMMO[crate.itemId];
     member.race.equippedItem = crate.itemId;
@@ -654,68 +1017,142 @@ export class RoomManager {
     this.broadcastRaceState(room, now);
   }
 
-  private handleUseItem(ws: WebSocket, msg: Extract<ClientMessage, { type: 'use_item' }>): void {
+  private handleScavengerCrateBreak(ws: WebSocket, crateIndexRaw: unknown): void {
+    const context = this.getMemberContext(ws);
+    if (!context) return;
+    const { room, member } = context;
+    if (room.phase !== 'playing' || !room.matchState) return;
+    if (typeof crateIndexRaw !== 'number' || !Number.isInteger(crateIndexRaw)) return;
+    if (crateIndexRaw < 0 || crateIndexRaw >= 22) return;
+
+    const now = Date.now();
+    if (member.race.respawningUntil > now || !member.pose) return;
+    if (member.state.skillId !== 'scavenger') return;
+    if (room.matchState.policeSim.isEmpSuppressed(member.id, now)) return;
+    if (member.race.equippedItem !== null && member.race.ammo > 0) return;
+    if (now < member.race.scavengerReadyAt) return;
+
+    member.race.scavengerReadyAt = now + MP_SCAVENGER_CD_MS;
+    const itemId = rollMpItemId();
+    const maxAmmo = MP_ITEMS_MAX_AMMO[itemId];
+    member.race.equippedItem = itemId;
+    member.race.ammo = maxAmmo;
+
+    this.send(member.ws, {
+      type: 'crate_granted',
+      crateId: -1,
+      itemId,
+      ammo: maxAmmo,
+      maxAmmo,
+    });
+  }
+
+  private cancelMemberArming(room: RoomRecord, member: RoomMember): void {
+    if (!member.race.armingItem) return;
+    member.race.armingItem = null;
+    this.broadcast(room, {
+      type: 'item_arm_cancelled',
+      playerId: member.id,
+    });
+  }
+
+  private handleUseItem(ws: WebSocket, _msg: Extract<ClientMessage, { type: 'use_item' }>): void {
     const context = this.getMemberContext(ws);
     if (!context) return;
     const { room, member } = context;
     if (room.phase !== 'playing' || !room.matchState) return;
 
     const now = Date.now();
-    if (member.race.respawningUntil > now) return;
+    if (member.race.respawningUntil > now || !member.pose) return;
     if (!member.race.equippedItem || member.race.ammo <= 0) return;
+    if (member.race.armingItem !== null) return;
 
-    const limit = PROTOCOL_WORLD_HALF_SIZE + 20;
-    const nums = [msg.x, msg.y, msg.z, msg.yaw];
-    if (
-      nums.some((n) => typeof n !== 'number' || !Number.isFinite(n)) ||
-      Math.abs(msg.x) > limit ||
-      Math.abs(msg.z) > limit ||
-      msg.y < -10 ||
-      msg.y > 60
-    ) {
-      return;
-    }
-
-    const usedItem = member.race.equippedItem;
-    member.race.ammo -= 1;
-    if (member.race.ammo <= 0) {
-      member.race.ammo = 0;
-      member.race.equippedItem = null;
-    }
-
-    this.send(member.ws, {
-      type: 'item_inventory',
-      itemId: member.race.equippedItem,
-      ammo: member.race.ammo,
-      maxAmmo: member.race.equippedItem ? MP_ITEMS_MAX_AMMO[member.race.equippedItem] : 0,
-    });
-
-    const payload = {
-      type: 'item_used' as const,
-      playerId: member.id,
-      itemId: usedItem,
-      x: msg.x,
-      y: msg.y,
-      z: msg.z,
-      yaw: msg.yaw,
+    const armItem = member.race.equippedItem;
+    member.race.armingItem = {
+      itemId: armItem,
+      fireAt: now + MP_ITEM_WINDUP_MS,
     };
-    if (usedItem === 'rocket' && member.pose?.invisible === true) {
-      this.send(member.ws, payload);
-    } else {
-      this.broadcast(room, payload);
-    }
 
-    room.matchState.policeSim.spawnItem(
-      member.id,
-      usedItem,
-      msg.x,
-      msg.y,
-      msg.z,
-      msg.yaw,
-      this.toSimPlayers(room, now),
-      now,
-      this.createPoliceCallbacks(room, now),
-    );
+    const armMsg: ServerMessage = {
+      type: 'item_arming',
+      playerId: member.id,
+      itemId: armItem,
+      durationMs: MP_ITEM_WINDUP_MS,
+    };
+    if (member.pose.invisible) {
+      this.send(member.ws, armMsg);
+    } else {
+      this.broadcast(room, armMsg);
+    }
+  }
+
+  private stepArmingItems(room: RoomRecord, now: number): void {
+    const match = room.matchState;
+    if (!match) return;
+    for (const member of room.members) {
+      const arm = member.race.armingItem;
+      if (!arm) continue;
+      if (member.race.respawningUntil > now || !member.pose) {
+        this.cancelMemberArming(room, member);
+        continue;
+      }
+      if (now < arm.fireAt) continue;
+
+      member.race.armingItem = null;
+      if (!member.race.equippedItem || member.race.ammo <= 0) {
+        this.broadcast(room, { type: 'item_arm_cancelled', playerId: member.id });
+        continue;
+      }
+
+      const usedItem = arm.itemId;
+      const fireX = member.pose.x;
+      const fireZ = member.pose.z;
+      const fireY =
+        usedItem === 'spikes'
+          ? getTownSurfaceHeight(fireX, fireZ, member.pose.y)
+          : member.pose.y;
+      const fireYaw = member.pose.yaw;
+
+      member.race.ammo -= 1;
+      if (member.race.ammo <= 0) {
+        member.race.ammo = 0;
+        member.race.equippedItem = null;
+      }
+
+      this.send(member.ws, {
+        type: 'item_inventory',
+        itemId: member.race.equippedItem,
+        ammo: member.race.ammo,
+        maxAmmo: member.race.equippedItem ? MP_ITEMS_MAX_AMMO[member.race.equippedItem] : 0,
+      });
+
+      const payload: ServerMessage = {
+        type: 'item_used',
+        playerId: member.id,
+        itemId: usedItem,
+        x: fireX,
+        y: fireY,
+        z: fireZ,
+        yaw: fireYaw,
+      };
+      if ((usedItem === 'rocket' || usedItem === 'toll_pass') && member.pose.invisible) {
+        this.send(member.ws, payload);
+      } else {
+        this.broadcast(room, payload);
+      }
+
+      match.policeSim.spawnItem(
+        member.id,
+        usedItem,
+        fireX,
+        fireY,
+        fireZ,
+        fireYaw,
+        this.toSimPlayers(room, now),
+        now,
+        this.createPoliceCallbacks(room, now),
+      );
+    }
   }
 
   private handleUseSkill(ws: WebSocket, msg: Extract<ClientMessage, { type: 'use_skill' }>): void {
@@ -740,28 +1177,68 @@ export class RoomManager {
       return;
     }
 
+    const isMapTargeted = msg.action === 'road_blocker' || msg.action === 'tar_bomb';
+    let sx = msg.x;
+    let sy = msg.y;
+    let sz = msg.z;
+    let syaw = msg.yaw;
+    if (!isMapTargeted) {
+      if (!member.pose) return;
+      sx = member.pose.x;
+      sy = member.pose.y;
+      sz = member.pose.z;
+      syaw = member.pose.yaw;
+      if (msg.action === 'tar_drop') {
+        sx += Math.sin(syaw) * 2.2;
+        sz += Math.cos(syaw) * 2.2;
+      }
+    }
+
     const ok = room.matchState.policeSim.handleSkillAction(
       member.id,
       msg.action,
-      msg.x,
-      msg.y,
-      msg.z,
-      msg.yaw,
+      sx,
+      sy,
+      sz,
+      syaw,
       this.toSimPlayers(room, now),
       now,
       this.createPoliceCallbacks(room, now),
       msg.durationMs,
     );
-    if (!ok) return;
+    if (!ok) {
+      if (msg.action === 'guardian_detonate') {
+        this.send(member.ws, {
+          type: 'race_state',
+          ...this.toRaceStateSnapshot(room, now),
+        });
+      } else if (msg.action !== 'tar_drop' && msg.action !== 'tar_stop') {
+        const sync = room.matchState.policeSim.getAuthoritativeSkillSync(
+          member.id,
+          member.state.skillId,
+          now,
+        );
+        this.send(member.ws, {
+          type: 'skill_state_sync',
+          ...sync,
+        });
+      }
+      return;
+    }
 
     if (msg.action === 'invisible' && member.pose) {
       member.pose.invisible = true;
+    } else if (msg.action === 'brute' && member.pose) {
+      member.pose.bruteActive = true;
+    } else if (msg.action === 'police_disguise' && member.pose) {
+      member.pose.policeDisguiseActive = true;
     }
 
     if (
       msg.action === 'invisible' ||
       msg.action === 'tar_drop' ||
       msg.action === 'road_blocker' ||
+      msg.action === 'tar_bomb' ||
       member.pose?.invisible === true
     ) {
       return;
@@ -780,10 +1257,10 @@ export class RoomManager {
       type: 'skill_used',
       playerId: member.id,
       action: msg.action,
-      x: msg.x,
-      y: msg.y,
-      z: msg.z,
-      yaw: msg.yaw,
+      x: sx,
+      y: sy,
+      z: sz,
+      yaw: syaw,
       ...(clampedApexDurationMs !== undefined ? { durationMs: clampedApexDurationMs } : {}),
     });
   }
@@ -830,23 +1307,23 @@ export class RoomManager {
     if (!context) return;
     const { room, member } = context;
     if (room.phase !== 'playing' || !room.matchState) return;
-    if (!isValidWreckReason(reasonRaw)) return;
+    if (!isValidWreckReason(reasonRaw) || reasonRaw === 'busted') return;
 
     const now = Date.now();
     if (member.race.respawningUntil > now) return;
 
-    room.matchState.policeSim.recordPlayerWrecked(member.id, this.toSimPlayers(room, now), now);
-    room.matchState.policeSim.clearPlayerOnRespawnOrLeave(member.id);
-
-    member.race.carriedFare = null;
-    member.race.respawningUntil = now + MP_RESPAWN_COOLDOWN_MS;
-    member.race.protectedUntil = 0;
-    if (member.pose) {
-      member.pose.respawning = true;
-      member.pose.speed = 0;
-      member.pose.invisible = false;
-      member.pose.protected = false;
+    let deathSource: MpDeathSource;
+    if (reasonRaw === 'out_of_bounds') {
+      deathSource = 'out_of_bounds';
+    } else if (member.race.lastDamageSource && now - member.race.lastDamageAt <= 6000) {
+      deathSource = member.race.lastDamageSource;
+    } else {
+      deathSource = 'crash';
     }
+
+    room.matchState.policeSim.recordPlayerWrecked(member.id, this.toSimPlayers(room, now), now);
+    room.matchState.policeSim.clearPlayerOnRespawnOrLeave(member.id, now);
+    this.applyMemberDeath(room, member, now, deathSource);
 
     this.broadcastRaceState(room, now);
   }
@@ -879,6 +1356,9 @@ export class RoomManager {
     room.matchState.lastSimStepAt = now;
     const dt = Math.max(0.01, Math.min(0.1, rawDt));
 
+    this.stepArmingItems(room, now);
+    this.stepPickupChannelsAndDrops(room, now);
+
     const simPlayers = this.toSimPlayers(room, now);
     room.matchState.policeSim.step(
       dt,
@@ -887,6 +1367,7 @@ export class RoomManager {
       simPlayers,
       this.createPoliceCallbacks(room, now),
     );
+    room.matchState.peakHeat = Math.max(room.matchState.peakHeat, room.matchState.policeSim.heatLevel);
 
     const poses: RemotePoseEntry[] = [];
     for (const member of room.members) {
@@ -920,6 +1401,11 @@ export class RoomManager {
   private createPoliceCallbacks(room: RoomRecord, now: number): PoliceSimCallbacks {
     return {
       onPlayerHit: (hit) => {
+        const target = room.members.find((m) => m.id === hit.targetId);
+        if (target && target.race.respawningUntil <= now) {
+          target.race.lastDamageSource = hit.source;
+          target.race.lastDamageAt = now;
+        }
         this.broadcast(room, {
           type: 'player_hit',
           ...hit,
@@ -929,16 +1415,8 @@ export class RoomManager {
         const target = room.members.find((m) => m.id === playerId);
         if (!target || target.race.respawningUntil > now) return;
         room.matchState?.policeSim.recordPlayerWrecked(playerId, this.toSimPlayers(room, now), now);
-        room.matchState?.policeSim.clearPlayerOnRespawnOrLeave(playerId);
-        target.race.carriedFare = null;
-        target.race.respawningUntil = now + MP_RESPAWN_COOLDOWN_MS;
-        target.race.protectedUntil = 0;
-        if (target.pose) {
-          target.pose.respawning = true;
-          target.pose.speed = 0;
-          target.pose.invisible = false;
-          target.pose.protected = false;
-        }
+        room.matchState?.policeSim.clearPlayerOnRespawnOrLeave(playerId, now);
+        this.applyMemberDeath(room, target, now, 'busted');
         this.broadcast(room, {
           type: 'player_busted',
           playerId,
@@ -976,6 +1454,38 @@ export class RoomManager {
           durationSec,
         });
       },
+      onTarBombSpawned: (ownerId, x, z, delaySec, radius, durationSec) => {
+        this.broadcast(room, {
+          type: 'tar_bomb_spawned',
+          ownerId,
+          x,
+          z,
+          delaySec,
+          radius,
+          durationSec,
+        });
+      },
+      onTarCleared: (x, z, yaw, reach, halfAngleRad) => {
+        this.broadcast(room, {
+          type: 'tar_cleared',
+          x,
+          z,
+          yaw,
+          reach,
+          halfAngleRad,
+        });
+      },
+      onOilSlickSpawned: (ownerId, x, y, z, radius, durationSec) => {
+        this.broadcast(room, {
+          type: 'oil_slick_spawned',
+          ownerId,
+          x,
+          y,
+          z,
+          radius,
+          durationSec,
+        });
+      },
     };
   }
 
@@ -999,6 +1509,10 @@ export class RoomManager {
     }
 
     if (room.phase === 'playing' && room.matchState) {
+      const now = Date.now();
+      this.cancelMemberArming(room, removed);
+      this.spawnDroppedPassengerIfCarrying(room, removed, now);
+      this.clearMemberPickupChannels(room, membership.playerId);
       room.matchState.policeSim.removePlayer(membership.playerId);
       room.matchState.departedStandings.push({
         id: removed.id,
@@ -1007,6 +1521,16 @@ export class RoomManager {
         faresDone: removed.race.faresDone,
         score: removed.race.score,
         connected: false,
+      });
+      room.matchState.departedAnalytics.push({
+        playerId: removed.id,
+        skillId: removed.state.skillId,
+        won: false,
+        connectedAtEnd: false,
+        faresDone: removed.race.faresDone,
+        score: removed.race.score,
+        deathsTotal: removed.race.deathsTotal,
+        deathsBySource: { ...removed.race.deathsBySource },
       });
     }
 
@@ -1133,6 +1657,10 @@ export class RoomManager {
       invisible: raw.invisible,
       respawning: raw.respawning,
       protected: raw.protected,
+      bruteActive: typeof raw.bruteActive === 'boolean' ? raw.bruteActive : false,
+      policeDisguiseActive:
+        typeof raw.policeDisguiseActive === 'boolean' ? raw.policeDisguiseActive : false,
+      tollPassActive: typeof raw.tollPassActive === 'boolean' ? raw.tollPassActive : false,
       bellSeq: Math.max(0, Math.floor(raw.bellSeq)),
     };
   }
@@ -1154,20 +1682,31 @@ export class RoomManager {
       { slotId: 0, spotIndex: spot0, active: true, respawnAt: 0, claimerX: null, claimerZ: null },
       { slotId: 1, spotIndex: spot1, active: true, respawnAt: 0, claimerX: null, claimerZ: null },
     ];
+    const crateIndices = ITEM_CRATE_SPOTS.map((_, idx) => idx);
+    for (let i = crateIndices.length - 1; i > 0; i--) {
+      const j = crypto.randomInt(i + 1);
+      [crateIndices[i], crateIndices[j]] = [crateIndices[j], crateIndices[i]];
+    }
+    const initialActiveCrates = new Set(crateIndices.slice(0, MP_ACTIVE_CRATE_COUNT));
     const crates: ServerCrateSlot[] = ITEM_CRATE_SPOTS.map(([x, z], crateId) => ({
       crateId,
       x,
       z,
       itemId: rollMpItemId(),
-      active: true,
-      respawnAt: 0,
+      active: initialActiveCrates.has(crateId),
     }));
 
     return {
       startedAt: now,
       lastSimStepAt: now,
       pickups,
+      droppedPickups: [],
+      nextDroppedId: 1,
+      pickupChannels: new Map(),
+      lastChannelSyncAt: now,
+      lastAnyChannelOrContest: false,
       crates,
+      crateRespawnQueue: [],
       policeSim: new PoliceRoomSim(),
       matchTimer: null,
       lastPeriodicSyncAt: now,
@@ -1175,6 +1714,8 @@ export class RoomManager {
       lastAnyRoleModelWanted: false,
       lastScoreReportAt: new Map(),
       departedStandings: [],
+      peakHeat: 1,
+      departedAnalytics: [],
     };
   }
 
@@ -1265,12 +1806,16 @@ export class RoomManager {
       }
     }
 
-    for (const crate of match.crates) {
-      if (!crate.active && crate.respawnAt > 0 && now >= crate.respawnAt) {
-        crate.itemId = rollMpItemId();
-        crate.active = true;
-        crate.respawnAt = 0;
-        dirty = true;
+    for (let i = match.crateRespawnQueue.length - 1; i >= 0; i--) {
+      if (now >= match.crateRespawnQueue[i]) {
+        match.crateRespawnQueue.splice(i, 1);
+        const inactive = match.crates.filter((c) => !c.active);
+        if (inactive.length > 0) {
+          const picked = inactive[crypto.randomInt(inactive.length)];
+          picked.itemId = rollMpItemId();
+          picked.active = true;
+          dirty = true;
+        }
       }
     }
 
@@ -1279,8 +1824,10 @@ export class RoomManager {
       if (member.race.respawningUntil > 0) {
         if (now >= member.race.respawningUntil) {
           member.race.respawningUntil = 0;
+          member.race.lastDamageSource = null;
+          member.race.lastDamageAt = 0;
           member.race.protectedUntil = now + MP_SPAWN_PROTECTION_MS;
-          match.policeSim.clearPlayerOnRespawnOrLeave(member.id);
+          match.policeSim.clearPlayerOnRespawnOrLeave(member.id, now);
           const pt = this.pickSafeRespawnPoint(room, member.id);
           member.pose = {
             t: now,
@@ -1348,6 +1895,69 @@ export class RoomManager {
           active: p.active,
         }))
       : [];
+    const droppedPickups: DroppedPickupSlot[] = match
+      ? match.droppedPickups.map((d) => ({
+          droppedId: d.droppedId,
+          x: d.x,
+          z: d.z,
+          dropoffSpotIndex: d.dropoffSpotIndex,
+          expiresInMs: Math.max(0, d.expiresAt - now),
+        }))
+      : [];
+    const pickupChannels: PickupChannelState[] = [];
+    if (match) {
+      for (const slot of match.pickups) {
+        if (!slot.active) continue;
+        const spot = FARE_SPOTS[slot.spotIndex];
+        if (!spot) continue;
+        const eligible = this.getEligiblePlayersAtPickup(room, spot.x, spot.z, now);
+        if (eligible.length >= 2) {
+          pickupChannels.push({
+            targetKind: 'slot',
+            targetId: slot.slotId,
+            playerId: null,
+            progress: 0,
+            contested: true,
+          });
+        } else {
+          const ch = match.pickupChannels.get(`slot:${slot.slotId}`);
+          if (ch) {
+            const durMs = this.getMemberChannelDurationMs(room, ch.playerId, now);
+            pickupChannels.push({
+              targetKind: 'slot',
+              targetId: slot.slotId,
+              playerId: ch.playerId,
+              progress: Math.max(0, Math.min(1, (now - ch.startedAt) / durMs)),
+              contested: false,
+            });
+          }
+        }
+      }
+      for (const d of match.droppedPickups) {
+        const eligible = this.getEligiblePlayersAtPickup(room, d.x, d.z, now);
+        if (eligible.length >= 2) {
+          pickupChannels.push({
+            targetKind: 'dropped',
+            targetId: d.droppedId,
+            playerId: null,
+            progress: 0,
+            contested: true,
+          });
+        } else {
+          const ch = match.pickupChannels.get(`dropped:${d.droppedId}`);
+          if (ch) {
+            const durMs = this.getMemberChannelDurationMs(room, ch.playerId, now);
+            pickupChannels.push({
+              targetKind: 'dropped',
+              targetId: d.droppedId,
+              playerId: ch.playerId,
+              progress: Math.max(0, Math.min(1, (now - ch.startedAt) / durMs)),
+              contested: false,
+            });
+          }
+        }
+      }
+    }
     const crates: SharedCrateSlot[] = match
       ? match.crates.map((c) => ({
           crateId: c.crateId,
@@ -1374,8 +1984,13 @@ export class RoomManager {
         respawning: m.race.respawningUntil > now,
         respawnMsLeft: Math.max(0, m.race.respawningUntil - now),
         bustedProgress: Math.round(match?.policeSim.getPlayerBustedProgress(m.id) ?? 0),
+        deathsTowardPenalty: m.race.deathsTowardPenalty,
         roleModelWantedSec:
           Math.round((match?.policeSim.getPlayerRoleModelWantedSec(m.id) ?? 0) * 10) / 10,
+        guardianShield:
+          m.state.skillId === 'guardian'
+            ? Math.round((match?.policeSim.getPlayerGuardianShield(m.id) ?? 0) * 10) / 10
+            : undefined,
       }))
       .sort((a, b) => {
         if (b.faresDone !== a.faresDone) return b.faresDone - a.faresDone;
@@ -1388,6 +2003,8 @@ export class RoomManager {
       heatLevel,
       policeDispatchMsLeft,
       pickups,
+      droppedPickups,
+      pickupChannels,
       crates,
       players,
     };
@@ -1404,8 +2021,26 @@ export class RoomManager {
 
   private endMatch(room: RoomRecord, winnerId: string, reason: MatchEndReason): void {
     const now = Date.now();
-    const startedAt = room.matchState?.startedAt ?? now;
-    const departed = room.matchState?.departedStandings ?? [];
+    const matchState = room.matchState;
+    const startedAt = matchState?.startedAt ?? now;
+    const departed = matchState?.departedStandings ?? [];
+    const durationSec = Math.max(1, Math.round((now - startedAt) / 1000));
+    const peakHeat = Math.max(matchState?.peakHeat ?? 1, matchState?.policeSim.heatLevel ?? 1);
+
+    const analyticsPlayers: MatchPlayerAnalytics[] = [
+      ...room.members.map((m) => ({
+        playerId: m.id,
+        skillId: m.state.skillId,
+        won: m.id === winnerId,
+        connectedAtEnd: true,
+        faresDone: m.race.faresDone,
+        score: m.race.score,
+        deathsTotal: m.race.deathsTotal,
+        deathsBySource: { ...m.race.deathsBySource },
+      })),
+      ...(matchState?.departedAnalytics ?? []),
+    ];
+    const winnerSkillId = analyticsPlayers.find((p) => p.playerId === winnerId)?.skillId ?? null;
 
     this.stopRoomTimers(room);
 
@@ -1441,12 +2076,23 @@ export class RoomManager {
       member.pose = null;
     }
 
+    this.analyticsLogger.recordMatch({
+      roomCode: room.code,
+      reason,
+      fareTarget: room.fareTarget,
+      durationSec,
+      peakHeat,
+      winnerId,
+      winnerSkillId,
+      players: analyticsPlayers,
+    });
+
     this.broadcast(room, {
       type: 'match_ended',
       winnerId,
       reason,
       fareTarget: room.fareTarget,
-      durationSec: Math.max(1, Math.round((now - startedAt) / 1000)),
+      durationSec,
       standings,
       room: this.toSnapshot(room),
     });

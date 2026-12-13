@@ -5,14 +5,14 @@ Adds a 2–4 player hosted-server multiplayer race mode to the existing Sike-Kar
 - **Project Mode:** Prototype / MVP — Solid 2–4 player hosted core loop in 3 net-new phases, skipping heavy matchmaking and ops ceremony (Cap: 2–4 phases)
 - **Build Approach:** Tracer Bullet (Connect hosted rooms and live synced driving across clients first, then layer shared fares/win rules and synced police + PvP sabotage)
 - **Source Idea:** `docs/scope/idea.md`
-- **Tech Stack:** Client uses TypeScript, Vite, Three.js, procedural Web Audio (established by existing repo); hosted multiplayer server uses Node.js HTTP + `ws` WebSockets (`tsx`/`esbuild`), Vite `/ws` dev proxy, and pure-TS shared modules (`src/shared/protocol.ts`, `src/shared/townGeometry.ts`) in a single-port Render-ready bundle
+- **Tech Stack:** Client uses TypeScript, Vite, Three.js, procedural Web Audio, `localStorage` Solo run history (established by existing repo); hosted multiplayer server uses Node.js HTTP + `ws` WebSockets (`tsx`/`esbuild`), Vite `/ws` dev proxy, pure-TS shared modules (`src/shared/protocol.ts`, `src/shared/townGeometry.ts`, `src/shared/version.ts`), and NDJSON + `GET /analytics` match telemetry in a single-port Render-ready bundle
 
 ## Non-Goals & Deferred
 Out of scope for the current roadmap so phases stay focused:
 - **Last-One-Standing Elimination Rule:** Explicitly dropped; wrecked or busted players respawn and only the first player to reach the fare target wins.
 - **Dual-Slot Spell Loadouts (1 Active + 1 Passive):** Deferred/out of scope; each player picks either 1 Active Spell or 1 Passive Ability in a shared Spell slot to prevent overpowered stacking and keep mobile HUD clean.
 - **Public Server Browser, Matchmaking & Accounts:** Deferred; MVP uses room codes or invite links with per-match display name/color and no persistent accounts or stats.
-- **In-Match Chat & Competitive Anti-Cheat Hardening:** Out of scope for Prototype/MVP.
+- **In-Match Chat & Full Anti-Cheat Hardening:** Out of scope for Prototype/MVP (beyond server-authoritative MP cooldown/charge enforcement in Phase 12).
 
 ## At a Glance
 
@@ -30,6 +30,10 @@ Out of scope for the current roadmap so phases stay focused:
 | 09 | Visual & Game Juice Improvements | Verified | [09-visual-and-game-juice-improvements.md](plans/09-visual-and-game-juice-improvements.md) |
 | 10 | Map Zoom, Controls, Ability Tuning & Solo Difficulty | Verified | [10-map-zoom-controls-ability-tuning-and-solo-difficulty.md](plans/10-map-zoom-controls-ability-tuning-and-solo-difficulty.md) |
 | 11 | Multi-Step Visual Tutorial | Verified | [11-multi-step-visual-tutorial.md](plans/11-multi-step-visual-tutorial.md) |
+| 12 | Core Balance, Combat Fairness & MP Rules Overhaul | Verified | [12-core-balance-combat-fairness-and-mp-rules-overhaul.md](plans/12-core-balance-combat-fairness-and-mp-rules-overhaul.md) |
+| 13 | Existing Ability Reworks & Tuning | Verified | [13-existing-ability-reworks-and-tuning.md](plans/13-existing-ability-reworks-and-tuning.md) |
+| 14 | New Abilities & Road Items Expansion | Verified | [14-new-abilities-and-road-items-expansion.md](plans/14-new-abilities-and-road-items-expansion.md) |
+| 15 | Match Analytics, Version Indicator & In-Game Patch Notes | Verified | [15-match-analytics-version-indicator-and-in-game-patch-notes.md](plans/15-match-analytics-version-indicator-and-in-game-patch-notes.md) |
 
 ---
 
@@ -173,3 +177,54 @@ Add a responsive 6-slide visual tutorial modal (Controls, Game Objective, Abilit
   - [x] Populate all 6 wireframe slide layouts (with Slide 6 CSS room cards & `onerror` fallbacks) and Desktop + Mobile Landscape responsive CSS
 - [x] Verify phase: `/check verify Multi-Step Visual Tutorial`
 Plan: [11-multi-step-visual-tutorial.md](plans/11-multi-step-visual-tutorial.md) · Code: `public/assets/tutorial/`, `src/ui/UIManager.ts`, `src/main.ts`, `src/style.css`
+
+### 12. Core Balance, Combat Fairness & MP Rules Overhaul · Verified
+Overhaul core combat fairness, consumables, items, and multiplayer race rules across Solo and Multiplayer: rework Tea into a 5s HoT (up to 50 HP, cancels on taking damage while ignoring minor wall scrapes, no cooldown reduction); rework all road items to 1 charge each with a telegraphed 1s windup, no auto-overwrite while holding an item, and a world item cap; rework passenger pickups to a 2s channel after pressing `F` (blocked/reset when 2+ players contest the circle in MP); make MP deaths drop the carried passenger on the road (snapped, keeping its dropoff), deduct 1 fare every 3 cumulative deaths (counter resets on trigger), and scale respawn timers by fares (`+4s`/fare on 3–5 fare matches, `+2s`/fare on 7–10 fare matches, 15s cap); enforce server-authoritative MP skill cooldowns/charges and MP hit i-frames; align chase persistence to 10s in Solo & MP; fix the Solo Boom multi-hit bug; and set Repair Garage cooldown to 60s.
+**Done when:** Tea HoT, 1-charge/1s-windup items with no overwrite and map cap, 2s contested passenger pickups, MP passenger death drops, 3-death fare penalty, fare-scaled respawn timers (15s cap), server-authoritative MP cooldowns/charges, MP i-frames, 10s chase persistence, single-hit Solo Boom, and 60s Repair Garage cooldown all work reliably in Solo and synced 2–4 player MP matches.
+- [x] Architect plan: `/architect Core Balance, Combat Fairness & MP Rules Overhaul`
+- [x] Build phase: `/develop Core Balance, Combat Fairness & MP Rules Overhaul`
+  - [x] Add shared `1`-charge item caps, `snapWorldPointToRoad`, and Phase 12 WS protocol contracts
+  - [x] Implement Tea `5s/50 HP` HoT (wall-scrape safe, no CD reduction), `60s` Repair Garage CD, single-hit Solo Boom, `10s` Solo chase, and `0.75s` MP hit i-frames
+  - [x] Rework road items with `5/6` world cap, no-overwrite guard, and `1.0s` mobile telegraphed windup (Solo + MP)
+  - [x] Implement `2.0s` contested passenger pickup channels and MP death-dropped road passengers (`30s` TTL)
+  - [x] Enforce MP 3-death fare penalty, fare-scaled respawn (`15s` cap), server-authoritative skill charges/CDs, and HUD/Guide updates
+- [x] Verify phase: `/check verify Core Balance, Combat Fairness & MP Rules Overhaul`
+Plan: [12-core-balance-combat-fairness-and-mp-rules-overhaul.md](plans/12-core-balance-combat-fairness-and-mp-rules-overhaul.md) · Code: `src/shared/townGeometry.ts`, `src/shared/protocol.ts`, `src/types.ts`, `src/physics/SikeKarController.ts`, `src/skills/SkillManager.ts`, `src/entities/PoliceManager.ts`, `src/gameplay/ItemManager.ts`, `src/gameplay/ObjectiveManager.ts`, `src/fx/EffectsManager.ts`, `src/audio/SoundEngine.ts`, `src/net/MultiplayerClient.ts`, `server/roomManager.ts`, `server/policeSim.ts`, `src/ui/UIManager.ts`, `src/ui/TouchController.ts`, `src/style.css`, `src/main.ts`
+
+### 13. Existing Ability Reworks & Tuning · Verified
+Rework and tune the existing spell roster so every pick has a distinct, healthy role: **Accelerate** becomes a pure no-drift grip/speedrunner passive (disables Drift; holding Drift/Accel grants 1.5× speed with improved cornering, tuned gas recovery so it is not a burden post-Tea rework, and clean-run score/combo rank callouts); **The Brute** moves to an Active juggernaut spell (enlarges Sike-Kar, 0.75× speed, bigger hitbox, heavy PvP ram damage, 70% damage reduction, knockback/cop-shove resistance); **The Guardian** becomes an Active/Passive hybrid (5s delay, +2/s regen, max 25 shield; cast above 10 shield to detonate for AoE damage equal to shield spent + light knockback, with stronger knockback at full 25); **God-Like Drifter** removes immunity from Super-Slide and adjusts Monster/God-Like cooldowns; **Tar Spill** gradually slows the caster down to 0.70× while active; **Time Trace** moves to 15s CD (1 charge) and preserves `max(currentHp, pastHp)`; and **The Role Model** flags Wanted on rival item or skill hits (ramming excluded).
+**Done when:** All seven reworked/tuned abilities match spec across Solo and synced Multiplayer (including EMP suppression, VFX/SFX, and updated Setup/Lobby/Guide text), Accelerate weaves cleanly without accidental drifting and awards clean-run combo callouts, and Brute and Guardian appear in the Active roster with their new mechanics.
+- [x] Architect plan: `/architect Existing Ability Reworks & Tuning`
+- [x] Build phase: `/develop Existing Ability Reworks & Tuning`
+  - [x] Update shared types & protocol contracts (`brute`/`guardian` Active roster, new actions, `bruteActive` pose)
+  - [x] Rework Accelerate (no-drift grip, `10s/2.5s/10s` gas, clean-run callouts), Tar self-slow, Time Trace (`15s`, `max` HP), and Apex Drifter (`5/14/20s`, no Tier-2 immunity)
+  - [x] Implement Active Brute (`1.45×` scale/hitbox, `6s/18s`, `70%` DR, `80%` knockback resist) and Hybrid Guardian (`5s/+2s/25` shield + `>10` AoE detonate)
+  - [x] Wire authoritative server MP logic (`policeSim.ts`, `roomManager.ts`) including Role Model rival item/skill Wanted flag (`42m`)
+  - [x] Update Setup/Lobby pickers, Guardian `25` shield HUD, Mobile Touch `'ACCEL'` label, and Street Manual Guide
+- [x] Verify phase: `/check verify Existing Ability Reworks & Tuning`
+Plan: [13-existing-ability-reworks-and-tuning.md](plans/13-existing-ability-reworks-and-tuning.md) · Code: `src/types.ts`, `src/shared/protocol.ts`, `src/physics/SikeKarController.ts`, `src/skills/SkillManager.ts`, `src/entities/SikeKarMesh.ts`, `src/entities/RemotePlayerManager.ts`, `src/entities/PoliceManager.ts`, `src/fx/EffectsManager.ts`, `src/main.ts`, `server/policeSim.ts`, `server/roomManager.ts`, `src/ui/UIManager.ts`, `src/ui/TouchController.ts`, `src/style.css`
+
+### 14. New Abilities & Road Items Expansion · Verified
+Expand build variety with 6 new abilities and 2 new road items across Solo and Multiplayer: **Active** — **Thingyan Splash** (cone water blast that clears tar, knocks back & slows rivals for 3s with no damage, and blinds cops), **Police Disguise** *(MP-only)* (5s cop-car disguise with transform puff, hides nameplate, shows as cop on minimap, ignored by cops, boosted ram damage including vs. Role Models, long CD), and **Tar-Bomb** (map-targeted AoE tar drop with brief ground warning); **Passive** — **Street Smart** (2 simultaneous passengers in Solo; 1.0s pickup + wider pickup radius in MP), **Adrenaline** (tiered low-HP speed: ≤70% +5%, ≤50% +10%, ≤30% +20%, ≤10% +50%), and **Scavenger** (smashing breakable wooden crates grants a random item on 10s internal CD only when item slot is empty—otherwise crate behaves normally; +20% item damage dealt / −20% taken); **Items** — **Oil Slick** (1s spinout puddle, wider radius for Scavenger) and **Toll Pass** (auto-opens toll gates for 10s / 15s for Scavenger). *(Architect note: after architecting, output matching 2D icon generation prompts for all 6 new skills and 2 new items using the Road Blocker cel-shaded style reference: "Stylized 2D arcade game skill icon for ..., bold dark navy-mahogany outline, glossy cel-shaded vector-painterly style, high contrast silhouette readable at 48x48 pixels, centered with generous padding, isolated on a clean transparent background, no frame, no text, no letters, no watermark.")*
+**Done when:** All 6 new abilities and 2 new items work end to end in Solo and synced MP with icons, VFX/SFX, and updated Setup/Lobby/Guide/Tutorial screens, Police Disguise is MP-only, Scavenger respects the empty-slot and 10s CD rules without flooding items, and consistent icon-generation prompts are produced during `/architect`.
+- [x] Architect plan: `/architect New Abilities & Road Items Expansion`
+- [x] Build phase: `/develop New Abilities & Road Items Expansion`
+  - [x] Extend shared types/protocol contracts & convert 8 `Assets/*.png` icons into `public/assets/` `.webp`
+  - [x] Implement world, mesh & physics primitives (disguise cruiser, proximity Toll Pass gates, Tar-Bomb zones, Oil Slick, blind/spinout, Adrenaline, Scavenger modifiers)
+  - [x] Build all 6 abilities, 2 items, Solo dual-passenger Street Smart, and VFX/SFX
+  - [x] Wire authoritative MP server & client sync (`policeSim.ts`, `roomManager.ts`, `RemotePlayerManager.ts`, `main.ts`)
+  - [x] Add Full Map Tar-Bomb Target Mode, disguised radar masking, Setup/Lobby grids, HUD badges, Guide & Tutorial updates
+- [x] Verify phase: `/check verify New Abilities & Road Items Expansion`
+Plan: [14-new-abilities-and-road-items-expansion.md](plans/14-new-abilities-and-road-items-expansion.md) · Code: `public/assets/skills/`, `public/assets/items/`, `src/types.ts`, `src/shared/protocol.ts`, `src/shared/townGeometry.ts`, `src/entities/PoliceCarMesh.ts`, `src/entities/PoliceManager.ts`, `src/entities/SikeKarMesh.ts`, `src/entities/RemotePlayerManager.ts`, `src/world/TownWorld.ts`, `src/physics/SikeKarController.ts`, `src/skills/SkillManager.ts`, `src/gameplay/ObjectiveManager.ts`, `src/gameplay/ItemManager.ts`, `src/fx/EffectsManager.ts`, `src/audio/SoundEngine.ts`, `src/net/MultiplayerClient.ts`, `server/policeSim.ts`, `server/roomManager.ts`, `src/ui/UIManager.ts`, `src/style.css`, `src/main.ts`
+
+### 15. Match Analytics, Version Indicator & In-Game Patch Notes · Verified
+Add lightweight balance telemetry, an in-game version indicator (starting at `v0.1.0`), and a player-facing **What's New / Patch Notes** modal: log server-side MP match analytics (skill pick rates, win rates, fares, death counts/sources) and local Solo run summaries; display the current game version (`v0.1.0`) cleanly in-game; and show a dismissible Patch Notes popup listing balance changes and new features once per version update (`localStorage`-gated, deferred around the first-time tutorial) that can also be re-opened from Landing.
+**Done when:** Completed MP and Solo runs record structured balance metrics, the in-game version indicator shows `v0.1.0`, and players automatically see the Patch Notes popup once on new versions and can re-open it anytime from Landing.
+- [x] Architect plan: `/architect Match Analytics, Version Indicator & In-Game Patch Notes`
+- [x] Build phase: `/develop Match Analytics, Version Indicator & In-Game Patch Notes`
+  - [x] Create `src/shared/version.ts` (`v0.1.0`, analytics death-source types & Patch Notes data)
+  - [x] Implement `server/analytics.ts` and wire MP death-source logging, `/healthz` version & `GET /analytics`
+  - [x] Implement `src/analytics/soloAnalytics.ts` & Solo death-source attribution in `PoliceManager`, `SikeKarController` & `main.ts`
+  - [x] Add `v0.1.0` indicators, Tutorial-deferred `#screen-patch-notes`, and `#screen-solo-stats` in `UIManager`, `style.css` & `main.ts`
+- [x] Verify phase: `/check verify Match Analytics, Version Indicator & In-Game Patch Notes`
+Plan: [15-match-analytics-version-indicator-and-in-game-patch-notes.md](plans/15-match-analytics-version-indicator-and-in-game-patch-notes.md) · Code: `src/shared/version.ts`, `server/analytics.ts`, `server/roomManager.ts`, `server/index.ts`, `src/analytics/soloAnalytics.ts`, `src/entities/PoliceManager.ts`, `src/physics/SikeKarController.ts`, `src/ui/UIManager.ts`, `src/style.css`, `src/main.ts`, `vite.config.ts`

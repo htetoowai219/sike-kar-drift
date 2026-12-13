@@ -19,12 +19,14 @@ export interface RivalRadarMarker {
   z: number;
   yaw: number;
   colorCss: string;
+  disguisedAsPolice?: boolean;
 }
 
 export interface RadarObjectiveMarker {
   x: number;
   z: number;
   isDropoff: boolean;
+  isDropped?: boolean;
 }
 
 export interface RemoteNameplateData {
@@ -66,16 +68,22 @@ export type SkillId =
   | 'tar'
   | 'invisible'
   | 'road_blocker'
+  | 'thingyan_splash'
+  | 'police_disguise'
+  | 'tar_bomb'
   | 'accelerate'
   | 'guardian'
   | 'godlike_drifter'
   | 'role_model'
   | 'brute'
-  | 'flash';
+  | 'flash'
+  | 'street_smart'
+  | 'adrenaline'
+  | 'scavenger';
 export type SkillKind = 'active' | 'passive';
 export type SkillHighlight = 'none' | 'rammed_boost' | 'rammed_penalty' | 'active_toggle';
 
-export type ItemId = 'spikes' | 'barrel' | 'jammer' | 'rocket';
+export type ItemId = 'spikes' | 'barrel' | 'jammer' | 'rocket' | 'oil_slick' | 'toll_pass';
 
 export type PlatformMode = 'pc' | 'mobile';
 export type MobileControlScheme = 'joystick' | 'buttons';
@@ -132,10 +140,10 @@ export const SKILLS_CATALOG: Record<SkillId, SkillMeta> = {
     name: 'Time Trace',
     kind: 'active',
     icon: '/assets/skills/time-trace.webp',
-    cooldownLabel: '20s CD',
-    shortDesc: 'Rewind 3s back in position, speed & HP.',
+    cooldownLabel: '15s CD',
+    shortDesc: 'Rewind 3s back in position & speed (never lowers HP).',
     detailDesc:
-      'Snaps back to your exact location, velocity, and HP from 3 seconds ago while clearing the Busted meter.',
+      'Snaps back to your exact location and velocity from 3 seconds ago, keeping the higher of your current or past HP while clearing the Busted meter.',
   },
   tar: {
     id: 'tar',
@@ -143,9 +151,9 @@ export const SKILLS_CATALOG: Record<SkillId, SkillMeta> = {
     kind: 'active',
     icon: '/assets/skills/tar.webp',
     cooldownLabel: '3.5–18s (Toggle)',
-    shortDesc: 'Spill slowing tar up to 10s (early stop = short CD).',
+    shortDesc: 'Spill slowing tar up to 10s (gradually slows you to 0.70×).',
     detailDesc:
-      'Press to spill sticky tar behind you; press again early to shorten cooldown. Slows ANY vehicle on tar by 20%–80%.',
+      'Press to spill sticky tar behind you; press again early to shorten cooldown. Slows ANY vehicle on tar by 20%–80%, and gradually slows the caster down to 0.70× while spilling.',
   },
   invisible: {
     id: 'invisible',
@@ -168,27 +176,57 @@ export const SKILLS_CATALOG: Record<SkillId, SkillMeta> = {
     detailDesc:
       'Holds up to 3 charges (starts match with 1). Opens the live town map in Target Mode; confirm any avenue lane to drop a tall 5s barricade that blocks cars and cops and cannot be jumped over. Canceling spends 0 charges.',
   },
+  thingyan_splash: {
+    id: 'thingyan_splash',
+    name: 'Thingyan Splash',
+    kind: 'active',
+    icon: '/assets/skills/thingyan-splash.webp',
+    cooldownLabel: '14s CD',
+    shortDesc: '14m water cone clears tar, shoves/slows rivals (0 DMG) & blinds cops 3.5s.',
+    detailDesc:
+      'Blasts a 14m forward cone (±38°) of Thingyan water: clears all tar puddles & Tar-Bomb zones inside the cone, knocks back (14 m/s) and slows MP rivals (0.55× for 3.0s) with 0 damage, and blinds cops in the cone for 3.5s so they lose lock and wander.',
+  },
+  police_disguise: {
+    id: 'police_disguise',
+    name: 'Police Disguise',
+    kind: 'active',
+    mpOnly: true,
+    icon: '/assets/skills/police-disguise.webp',
+    cooldownLabel: '24s CD · MP Only',
+    shortDesc: '5s police car disguise: hides nameplate, shows as cop on radar & 1.5× ram.',
+    detailDesc:
+      'MP-only infiltration: puffs into a police cruiser for 5.0s. Hides your nameplate from rivals, disguises you as a police dot on rival minimaps/full maps, makes all cops ignore you, and grants 1.5× PvP ram damage (including vs. Role Models). Stays disguised on rival hits; only EMP cancels it.',
+  },
+  tar_bomb: {
+    id: 'tar_bomb',
+    name: 'Tar-Bomb',
+    kind: 'active',
+    icon: '/assets/skills/tar-bomb.webp',
+    cooldownLabel: '18s CD',
+    shortDesc: 'Open live map to drop a 10m slowing tar bomb after a 1.2s warning.',
+    detailDesc:
+      'Opens the live town map in Target Mode (canceling spends 0 CD). Confirm any spot to drop a 1.2s pulsing warning ring that detonates into a 10m radius tar zone (10s lifetime), slowing all vehicles inside. Cleared by Thingyan Splash.',
+  },
   accelerate: {
     id: 'accelerate',
     name: 'Accelerate',
     kind: 'passive',
-    passiveSubtitle: 'Nitro Pedal',
+    passiveSubtitle: 'Nitro Grip',
     icon: '/assets/skills/accelerate.webp',
-    cooldownLabel: 'Passive · Drift Hold',
-    shortDesc: 'Hold Drift (or Accel) for 1.5× speed — works straight AND while drifting.',
+    cooldownLabel: 'Passive · No Drift',
+    shortDesc: 'Disables Drift. Hold Accel for 1.5× speed, crisp grip & clean-run combos.',
     detailDesc:
-      'Turns Drift into "Accelerate and Drift": holding Drift (or the mobile Accel pad) boosts top speed 1.5× (stacks with Rocket up to 2.25×) both straight ahead AND while drifting (10s drain, 5s idle, 20s recharge). Tea & Fares refill gas; EMP suppresses for 3s.',
+      'Pure speedrunner passive: disables drifting completely. Hold Accel (Space/Right-Click or mobile ACCEL) for 1.5× speed with sharper cornering and reduced sidecar pull (10s drain, 2.5s idle, 10s recharge; fares refill). Clean high-speed runs build combo callouts; wall hits or damage reset the streak. EMP suppresses for 3s.',
   },
   guardian: {
     id: 'guardian',
     name: 'The Guardian',
-    kind: 'passive',
-    passiveSubtitle: 'Iron Ward',
+    kind: 'active',
     icon: '/assets/skills/guardian.webp',
-    cooldownLabel: 'Passive · Iron Ward',
-    shortDesc: '7s undamaged builds +1 shield/s up to 20 before HP.',
+    cooldownLabel: 'Shield · >10 Detonate',
+    shortDesc: '5s undamaged builds +2 shield/s (max 25). Cast >10 to blast nearby foes.',
     detailDesc:
-      'Staying undamaged for 7.0s regenerates +1 Shield/sec up to 20 max Shield. Incoming hits drain Shield before HP and reset the 7s timer. EMP pauses regen and bypasses Shield for 3s.',
+      'Active/Passive hybrid: after 5.0s undamaged, regenerates +2 Shield/sec up to 25 max (absorbs damage before HP). Press Skill above 10 Shield to spend all Shield in an 8.5m AoE blast dealing damage equal to Shield spent (11–25), with stronger knockback & longer cop stun at full 25. EMP pauses regen, bypasses Shield, and blocks detonate for 3s.',
   },
   godlike_drifter: {
     id: 'godlike_drifter',
@@ -197,11 +235,11 @@ export const SKILLS_CATALOG: Record<SkillId, SkillMeta> = {
     maxCharges: 2,
     passiveSubtitle: 'Apex Drifter',
     icon: '/assets/skills/godlike-drifter.webp',
-    cooldownLabel: 'Passive · ×2 · 5/10/15s CD',
+    cooldownLabel: 'Passive · ×2 · 5/14/20s CD',
     shortDesc:
-      '2 charges — Super Slide (3s), Monster (5s), or God-Like (8s) drift grants speed, immunity & 1.5× ram.',
+      '2 charges — Super Slide (3s speed+ram), Monster (5s) & God-Like (8s) add immunity.',
     detailDesc:
-      'Holds 2 charges (recharges sequentially). Exiting a Super Slide (3s boost / 5s CD), Monster Drift (5s / 10s CD), or God-Like Sike-Kar (8s / 15s CD) grants 1.35× speed, full damage immunity, and 1.5× PvP ram damage. Suppressed for 3s by EMP.',
+      'Holds 2 charges (recharges sequentially). Super Slide (3s / 5s CD) grants 1.35× speed & 1.5× PvP ram (no immunity). Monster Drift (5s / 14s CD) and God-Like Sike-Kar (8s / 20s CD) also grant full damage immunity. Suppressed for 3s by EMP.',
   },
   role_model: {
     id: 'role_model',
@@ -211,20 +249,19 @@ export const SKILLS_CATALOG: Record<SkillId, SkillMeta> = {
     passiveSubtitle: 'Model Citizen',
     icon: '/assets/skills/role-model.webp',
     cooldownLabel: 'Passive · MP Only',
-    shortDesc: 'Cops ignore you unless committing a crime near police.',
+    shortDesc: 'Cops ignore you unless hitting cops or using items/skills on rivals nearby.',
     detailDesc:
-      'Police ignore you unless you bump/damage a cop or wreck a rival within 42m of police, flagging WANTED for 10s (refreshed near cops). EMP strips immunity for 3s.',
+      'Police ignore you unless you bump/damage a cop, hit a rival with an item or skill, or wreck a rival within 42m of police (PvP ramming excluded), flagging WANTED for 10s. EMP strips immunity for 3s.',
   },
   brute: {
     id: 'brute',
     name: 'The Brute',
-    kind: 'passive',
-    passiveSubtitle: 'Heavy Rig',
+    kind: 'active',
     icon: '/assets/skills/brute.webp',
-    cooldownLabel: 'Passive · Heavy Rig',
-    shortDesc: '150 HP, 0.75× speed, 2× PvP ram DMG & 50% Tea heal.',
+    cooldownLabel: '6s Active · 18s CD',
+    shortDesc: 'Enlarge 1.45× for 6s: 70% DR, 80% knockback resist & 2.25× ram (0.75× speed).',
     detailDesc:
-      'Built heavy: 150 max HP and 2× PvP ram damage (multiplied after speed calc), traded for 0.75× speed and 50% Lat Phat Yay healing (+12.5 HP). EMP drops ram bonus and sets speed to 1.0× for 3s.',
+      'Active Juggernaut (standard 100 HP & full Tea heal): grows 1.45× larger for 6s with a bigger hitbox, 0.75× speed, 70% damage reduction, 80% knockback/cop-shove resistance, 2.25× PvP ram damage, and bonus Solo cop-ram damage. EMP cancels immediately and locks recast for 3s.',
   },
   flash: {
     id: 'flash',
@@ -236,6 +273,39 @@ export const SKILLS_CATALOG: Record<SkillId, SkillMeta> = {
     shortDesc: '1.25× speed, spike immunity & 50% tar resist; 1.5× DMG taken.',
     detailDesc:
       '1.25× top speed, complete immunity to rival Road Spikes, and 50% reduced tar slowdown—at the cost of 1.5× damage taken from all sources. EMP removes speed, spike, and tar perks for 3s.',
+  },
+  street_smart: {
+    id: 'street_smart',
+    name: 'Street Smart',
+    kind: 'passive',
+    passiveSubtitle: 'Urban Router',
+    icon: '/assets/skills/street-smart.webp',
+    cooldownLabel: 'Passive · ×2 Solo / Fast MP',
+    shortDesc: 'Solo: carry 2 passengers at once. MP: 1.0s pickup channel & 7.5m range.',
+    detailDesc:
+      'In Solo, carry up to 2 simultaneous passengers with independent live drop-offs (overhead arrow tracks the nearest drop-off). In Multiplayer, halves pickup channel time to 1.0s and widens interact/contest radius to 7.5m. EMP suppresses MP perks for 3s.',
+  },
+  adrenaline: {
+    id: 'adrenaline',
+    name: 'Adrenaline',
+    kind: 'passive',
+    passiveSubtitle: 'Surge Engine',
+    icon: '/assets/skills/adrenaline.webp',
+    cooldownLabel: 'Passive · Low-HP Speed',
+    shortDesc: 'Low-HP speed surge: ≤70% +5%, ≤50% +10%, ≤30% +20%, ≤10% +50%.',
+    detailDesc:
+      'Boosts top speed as HP drops: +5% at ≤70% HP, +10% at ≤50% HP, +20% at ≤30% HP, and +50% at ≤10% HP. Suppressed for 3s by EMP.',
+  },
+  scavenger: {
+    id: 'scavenger',
+    name: 'Scavenger',
+    kind: 'passive',
+    passiveSubtitle: 'Crate Raider',
+    icon: '/assets/skills/scavenger.webp',
+    cooldownLabel: 'Passive · Crate Loot',
+    shortDesc: 'Wooden crates grant a road item (10s CD, empty slot only); ±20% item DMG.',
+    detailDesc:
+      'Smashing a breakable wooden crate grants a random road item (10s internal CD) ONLY when your item slot is empty. Also grants +20% item damage dealt, −20% item damage taken, 4.0m Oil Slick radius, and 15s Toll Pass duration. EMP suppresses for 3s.',
   },
 };
 
@@ -260,29 +330,43 @@ export const ITEMS_CATALOG: Record<ItemId, ItemMeta> = {
     id: 'spikes',
     name: 'Road Spikes',
     icon: '/assets/items/spikes.webp',
-    maxAmmo: 2,
-    shortDesc: 'Drop spike strip (×2) — instant puncture wreck on police.',
+    maxAmmo: 1,
+    shortDesc: '1s windup · Drop spike strip — instant puncture wreck on police.',
   },
   barrel: {
     id: 'barrel',
     name: 'Rolling Barrel',
     icon: '/assets/items/barrel.webp',
-    maxAmmo: 3,
-    shortDesc: 'Roll drum backward (×3) — 60 DMG & stun on hit.',
+    maxAmmo: 1,
+    shortDesc: '1s windup · Roll drum backward — 60 DMG & stun on hit.',
   },
   jammer: {
     id: 'jammer',
     name: 'Signal Jammer',
     icon: '/assets/items/jammer.webp',
     maxAmmo: 1,
-    shortDesc: '24m EMP pulse — stuns cops (35 DMG, 4.5s) & disables rival spells (3s).',
+    shortDesc: '1s windup · 24m EMP pulse — stuns cops (35 DMG, 4.5s) & disables rival spells (3s).',
   },
   rocket: {
     id: 'rocket',
     name: 'Rocket Booster',
     icon: '/assets/items/rocket.webp',
     maxAmmo: 1,
-    shortDesc: '1.5× speed for 5s — cannot brake or stop, steer to survive!',
+    shortDesc: '1s windup · 1.5× speed for 5s — cannot brake or stop, steer to survive!',
+  },
+  oil_slick: {
+    id: 'oil_slick',
+    name: 'Oil Slick',
+    icon: '/assets/items/oil-slick.webp',
+    maxAmmo: 1,
+    shortDesc: '1s windup · Drop 16s slick puddle — 1.0s rival spinout (1.5s vs cops).',
+  },
+  toll_pass: {
+    id: 'toll_pass',
+    name: 'Toll Pass',
+    icon: '/assets/items/toll-pass.webp',
+    maxAmmo: 1,
+    shortDesc: '1s windup · 10s VIP pass (15s Scavenger) — auto-lifts toll gates within 24m.',
   },
 };
 
@@ -309,6 +393,7 @@ export interface SkillHudState {
   passiveAlert?: boolean;
   shield: number;
   maxShield: number;
+  guardianDetonateReady?: boolean;
 }
 
 export interface ItemHudState {
@@ -317,11 +402,19 @@ export interface ItemHudState {
   name: string;
   ammo: number;
   maxAmmo: number;
+  armingRemaining: number;
+  armingMax: number;
+  tollPassRemaining: number;
+  tollPassMax: number;
 }
 
 export interface FareHudState {
   hasPassenger: boolean;
+  passengersAboard: number;
+  maxPassengers: number;
   pickupProgress: number; // 0..1
+  channelProgress: number; // 0..1
+  channelContested: boolean;
   destinationName: string;
   faresDone: number;
   faresRequired: number;
@@ -397,6 +490,7 @@ export interface GameEvents {
   graceChanged: { waitingForInput: boolean; graceSeconds: number };
   perimeterWarning: { active: boolean; secondsLeft: number };
   repairProgress: { active: boolean; progress: number };
+  teaHotChanged: { active: boolean; remaining: number; maxDuration: number; ratePerSec: number };
   popup: PopupMessage;
   settingsChanged: GameSettings;
 }

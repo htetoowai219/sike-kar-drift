@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { SKILLS_CATALOG, SkillId } from '../types';
+import { ITEMS_CATALOG, ItemId, SKILLS_CATALOG, SkillId } from '../types';
 
 interface Particle {
   mesh: THREE.Mesh;
@@ -29,6 +29,17 @@ interface OverheadSkillIcon {
   maxLife: number;
 }
 
+interface ItemArmingTelegraph {
+  ownerKey: string;
+  ring: THREE.Mesh;
+  ringMat: THREE.MeshBasicMaterial;
+  sprite: THREE.Sprite;
+  spriteMat: THREE.SpriteMaterial;
+  getAnchor: () => THREE.Vector3 | null;
+  life: number;
+  maxLife: number;
+}
+
 const OVERHEAD_ICON_DURATION_SEC = 1.35;
 const MAX_OVERHEAD_ICONS = 16;
 
@@ -36,7 +47,10 @@ export class EffectsManager {
   private readonly particles: Particle[] = [];
   private readonly skillRings: SkillRing[] = [];
   private readonly overheadIcons: OverheadSkillIcon[] = [];
+  private readonly armingTelegraphs = new Map<string, ItemArmingTelegraph>();
   private readonly skillIconTextures = new Map<SkillId, THREE.CanvasTexture>();
+  private readonly itemIconTextures = new Map<ItemId, THREE.Texture>();
+  private readonly itemTextureLoader = new THREE.TextureLoader();
   private readonly coloredMatCache = new Map<number, THREE.MeshBasicMaterial>();
   private readonly skidMarks: THREE.Mesh[] = [];
   private skidCursor = 0;
@@ -113,6 +127,91 @@ export class EffectsManager {
       icon.mat.dispose();
     }
     this.overheadIcons.length = 0;
+    for (const key of Array.from(this.armingTelegraphs.keys())) {
+      this.cancelItemArming(key);
+    }
+  }
+
+  private colorForItem(itemId: ItemId): number {
+    switch (itemId) {
+      case 'spikes':
+        return 0xe5a93b;
+      case 'barrel':
+        return 0xd93829;
+      case 'jammer':
+        return 0x38bdf8;
+      case 'rocket':
+        return 0xff6b2b;
+      case 'oil_slick':
+        return 0xa855f7;
+      case 'toll_pass':
+        return 0x22c55e;
+    }
+  }
+
+  private getItemIconTexture(itemId: ItemId): THREE.Texture {
+    const existing = this.itemIconTextures.get(itemId);
+    if (existing) return existing;
+    const tex = this.itemTextureLoader.load(ITEMS_CATALOG[itemId].icon);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    this.itemIconTextures.set(itemId, tex);
+    return tex;
+  }
+
+  startItemArming(
+    ownerKey: string,
+    itemId: ItemId,
+    durationSec: number,
+    getAnchor: () => THREE.Vector3 | null,
+  ): void {
+    this.cancelItemArming(ownerKey);
+    const col = this.colorForItem(itemId);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: col,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false,
+    });
+    const ring = new THREE.Mesh(this.skillRingGeo, ringMat);
+    ring.rotation.x = -Math.PI / 2;
+
+    const spriteMat = new THREE.SpriteMaterial({
+      map: this.getItemIconTexture(itemId),
+      transparent: true,
+      opacity: 0.95,
+      depthWrite: false,
+    });
+    const sprite = new THREE.Sprite(spriteMat);
+    sprite.scale.setScalar(1.05);
+
+    const anchor = getAnchor();
+    if (anchor) {
+      ring.position.set(anchor.x, anchor.y + 0.14, anchor.z);
+      sprite.position.set(anchor.x, anchor.y + 2.35, anchor.z);
+    }
+    this.scene.add(ring, sprite);
+
+    const maxLife = Math.max(0.15, durationSec);
+    this.armingTelegraphs.set(ownerKey, {
+      ownerKey,
+      ring,
+      ringMat,
+      sprite,
+      spriteMat,
+      getAnchor,
+      life: maxLife,
+      maxLife,
+    });
+  }
+
+  cancelItemArming(ownerKey: string): void {
+    const entry = this.armingTelegraphs.get(ownerKey);
+    if (!entry) return;
+    this.scene.remove(entry.ring, entry.sprite);
+    entry.ringMat.dispose();
+    entry.spriteMat.dispose();
+    this.armingTelegraphs.delete(ownerKey);
   }
 
   addSkidMarks(wheelPositions: THREE.Vector3[], yaw: number, intensity: number): void {
@@ -346,8 +445,9 @@ export class EffectsManager {
         this.spawnColoredBurst(pos, 16, 0xfbbf24, 9.0, 4.4, 9, 1.3, 0.48);
         break;
       case 'guardian':
-        this.spawnSkillRing(pos.x, ringY, pos.z, 0x38bdf8, 0.9, 3.5, 0.45, 2.6, 0.85);
-        this.spawnColoredBurst(pos, 12, 0x7dd3fc, 5.5, 4.2, 5, 1.15, 0.48);
+        this.spawnSkillRing(pos.x, ringY, pos.z, 0x38bdf8, 1.0, 8.5, 0.5, 0.4, 0.92);
+        this.spawnSkillRing(pos.x, ringY + 0.14, pos.z, 0xfbbf24, 0.8, 6.2, 0.42, 1.6, 0.88);
+        this.spawnColoredBurst(pos, 18, 0x7dd3fc, 9.5, 4.6, 7, 1.25, 0.48);
         break;
       case 'role_model':
         this.spawnSkillRing(pos.x, ringY, pos.z, 0xef4444, 1.0, 4.2, 0.44, 1.0, 0.88);
@@ -356,11 +456,91 @@ export class EffectsManager {
         this.spawnColoredBurst(pos, 8, 0x3b82f6, 6.8, 4.0, 9, 1.1, 0.4);
         break;
       case 'brute':
+        this.spawnSkillRing(pos.x, ringY, pos.z, 0xf97316, 1.1, 5.4, 0.48, 0.3, 0.92);
+        this.spawnSkillRing(pos.x, ringY + 0.14, pos.z, 0xdc2626, 0.85, 3.8, 0.38, 1.2, 0.86);
+        this.spawnColoredBurst(pos, 18, 0xf97316, 8.8, 4.4, 11, 1.35, 0.46);
+        break;
       case 'flash':
         this.spawnSkillRing(pos.x, ringY, pos.z, 0x38bdf8, 0.9, 3.2, 0.4, 1.2, 0.75);
         this.spawnColoredBurst(pos, 10, 0x38bdf8, 6.0, 3.5, 9, 1.1, 0.4);
         break;
+      case 'thingyan_splash':
+        this.spawnSkillRing(pos.x, ringY, pos.z, 0x22d3ee, 0.9, 5.2, 0.44, 0.4, 0.9);
+        this.spawnColoredBurst(pos, 16, 0x67e8f9, 8.5, 4.6, 12, 1.25, 0.44);
+        break;
+      case 'police_disguise':
+        this.spawnSkillRing(pos.x, ringY, pos.z, 0x3b82f6, 0.9, 4.2, 0.45, 0.8, 0.88);
+        this.spawnSkillRing(pos.x, ringY + 0.14, pos.z, 0xef4444, 0.7, 3.3, 0.36, 1.4, 0.82);
+        this.spawnDisguisePuff(pos);
+        break;
+      case 'tar_bomb':
+        this.spawnSkillRing(pos.x, ringY, pos.z, 0xf59e0b, 1.2, 6.2, 0.52, 0, 0.92);
+        this.spawnSkillRing(pos.x, ringY + 0.1, pos.z, 0x7c3aed, 0.9, 4.6, 0.42, 0.8, 0.85);
+        this.spawnColoredBurst(pos, 16, 0x7c3aed, 9.0, 4.4, 12, 1.3, 0.46);
+        break;
+      case 'street_smart':
+        this.spawnSkillRing(pos.x, ringY, pos.z, 0x34d399, 0.8, 3.2, 0.4, 1.0, 0.8);
+        this.spawnColoredBurst(pos, 10, 0xf59e0b, 5.8, 3.2, 9, 1.05, 0.4);
+        break;
+      case 'adrenaline':
+        this.spawnSkillRing(pos.x, ringY, pos.z, 0xef4444, 0.9, 3.6, 0.4, 1.2, 0.85);
+        this.spawnColoredBurst(pos, 12, 0xfacc15, 7.2, 3.8, 10, 1.15, 0.42);
+        break;
+      case 'scavenger':
+        this.spawnSkillRing(pos.x, ringY, pos.z, 0xf59e0b, 0.8, 3.4, 0.42, 1.1, 0.88);
+        this.spawnColoredBurst(pos, 12, 0xfef08a, 6.4, 4.2, 11, 1.15, 0.42);
+        break;
     }
+  }
+
+  spawnWaterCone(
+    pos: THREE.Vector3,
+    yaw: number,
+    reach = 14.0,
+    halfAngleRad = (38 * Math.PI) / 180,
+  ): void {
+    const cyanMat = this.getColoredMat(0x22d3ee);
+    const foamMat = this.getColoredMat(0xe0f2fe);
+    const count = 34;
+    for (let i = 0; i < count; i++) {
+      const angOffset = (Math.random() * 2 - 1) * halfAngleRad;
+      const sprayYaw = yaw + angOffset;
+      const spd = (0.55 + Math.random() * 0.65) * reach * 1.9;
+      const vx = -Math.sin(sprayYaw) * spd;
+      const vz = -Math.cos(sprayYaw) * spd;
+      this.spawnParticle(
+        pos.x + vx * 0.04,
+        pos.y + 0.65 + Math.random() * 0.35,
+        pos.z + vz * 0.04,
+        vx,
+        1.8 + Math.random() * 3.6,
+        vz,
+        0.38 + Math.random() * 0.22,
+        11,
+        1.45,
+        this.boxGeo,
+        i % 3 === 0 ? foamMat : cyanMat,
+      );
+    }
+  }
+
+  spawnDisguisePuff(pos: THREE.Vector3): void {
+    for (let i = 0; i < 10; i++) {
+      this.spawnParticle(
+        pos.x + (Math.random() - 0.5) * 1.4,
+        pos.y + 0.7 + Math.random() * 0.7,
+        pos.z + (Math.random() - 0.5) * 1.4,
+        (Math.random() - 0.5) * 3.2,
+        1.6 + Math.random() * 2.4,
+        (Math.random() - 0.5) * 3.2,
+        0.65 + Math.random() * 0.25,
+        -0.4,
+        1.9,
+        this.puffGeo,
+        this.dustMat,
+      );
+    }
+    this.spawnColoredBurst(pos, 10, 0x93c5fd, 5.2, 3.0, 6, 1.15, 0.42);
   }
 
   private getOrCreateSkillIconTexture(skillId: SkillId): THREE.CanvasTexture {
@@ -518,6 +698,23 @@ export class EffectsManager {
       icon.sprite.position.set(anchor.x, anchor.y + 2.45 + t * 0.72, anchor.z);
       icon.sprite.scale.setScalar(scale);
       icon.mat.opacity = opacity;
+    }
+
+    for (const [key, arm] of this.armingTelegraphs.entries()) {
+      arm.life -= dt;
+      const anchor = arm.getAnchor();
+      if (arm.life <= 0 || !anchor) {
+        this.cancelItemArming(key);
+        continue;
+      }
+      const prog = 1 - arm.life / arm.maxLife;
+      const pulse = 1 + Math.sin(prog * Math.PI * 10) * 0.16;
+      const ringScale = THREE.MathUtils.lerp(1.9, 0.85, prog) * pulse;
+      arm.ring.position.set(anchor.x, anchor.y + 0.14, anchor.z);
+      arm.ring.scale.setScalar(ringScale);
+      arm.ringMat.opacity = 0.45 + prog * 0.5;
+      arm.sprite.position.set(anchor.x, anchor.y + 2.35 + Math.sin(prog * Math.PI * 6) * 0.12, anchor.z);
+      arm.sprite.scale.setScalar(THREE.MathUtils.lerp(0.95, 1.38, prog) * pulse);
     }
   }
 }

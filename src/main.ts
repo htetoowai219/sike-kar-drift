@@ -51,10 +51,17 @@ import {
   sanitizeDisplayName,
 } from './shared/protocol';
 import { CopHpBarData, UIManager } from './ui/UIManager';
+import {
+  clearSoloAnalytics,
+  loadSoloAnalyticsSummary,
+  recordSoloRun,
+} from './analytics/soloAnalytics';
+import { GAME_VERSION, type SoloDeathSource } from './shared/version';
 
 const SETTINGS_STORAGE_KEY = 'sike_kar_settings_v3';
 const MP_NAME_STORAGE_KEY = 'sike_kar_mp_name';
 const TUTORIAL_SEEN_STORAGE_KEY = 'sike_kar_tutorial_seen_v1';
+const PATCH_NOTES_SEEN_STORAGE_KEY = 'sike_kar_patch_notes_seen_version_v1';
 
 function hasSeenTutorial(): boolean {
   try {
@@ -67,6 +74,22 @@ function hasSeenTutorial(): boolean {
 function markTutorialSeen(): void {
   try {
     window.localStorage.setItem(TUTORIAL_SEEN_STORAGE_KEY, '1');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function hasSeenPatchNotes(): boolean {
+  try {
+    return window.localStorage.getItem(PATCH_NOTES_SEEN_STORAGE_KEY) === GAME_VERSION;
+  } catch {
+    return false;
+  }
+}
+
+function markPatchNotesSeen(): void {
+  try {
+    window.localStorage.setItem(PATCH_NOTES_SEEN_STORAGE_KEY, GAME_VERSION);
   } catch {
     // Ignore storage errors
   }
@@ -216,11 +239,27 @@ class SikeKarGame {
   private soloRespawning = false;
   private soloRespawnSecLeft = 0;
   private soloRespawnReasonLabel = 'WRECKED';
+  private soloDeathsCount = 0;
+  private soloDeathSources: Partial<Record<SoloDeathSource, number>> = {};
 
-  private latestItemHud: ItemHudState = { itemId: null, icon: '', name: 'Empty', ammo: 0, maxAmmo: 0 };
+  private latestItemHud: ItemHudState = {
+    itemId: null,
+    icon: '',
+    name: 'Empty',
+    ammo: 0,
+    maxAmmo: 0,
+    armingRemaining: 0,
+    armingMax: 1.0,
+    tollPassRemaining: 0,
+    tollPassMax: 10.0,
+  };
   private latestFareHud: FareHudState = {
     hasPassenger: false,
+    passengersAboard: 0,
+    maxPassengers: 1,
     pickupProgress: 0,
+    channelProgress: 0,
+    channelContested: false,
     destinationName: '',
     faresDone: 0,
     faresRequired: 0,
@@ -278,7 +317,13 @@ class SikeKarGame {
     this.police = new PoliceManager(this.scene, this.world, this.bus, this.fx, this.sound);
     this.skills = new SkillManager(this.scene, this.bus, this.sound, this.fx);
     this.skills.setRoadBlockerHooks({
-      onOpenTarget: () => this.ui.openFullMapForRoadBlocker(),
+      onOpenTarget: (mode) => {
+        if (mode === 'tar_bomb') {
+          this.ui.openFullMapForTarBomb();
+        } else {
+          this.ui.openFullMapForRoadBlocker();
+        }
+      },
       onCloseTarget: () => {
         if (this.ui.isRoadBlockerTargetMode()) {
           this.ui.closeFullMap();
@@ -295,6 +340,11 @@ class SikeKarGame {
       onOpenMultiplayer: () => this.openMultiplayerEntry(),
       onOpenTutorial: () => this.openTutorial(),
       onCloseTutorial: () => this.closeTutorial(),
+      onOpenPatchNotes: () => this.openPatchNotes(),
+      onClosePatchNotes: () => this.closePatchNotes(),
+      onOpenSoloStats: () => this.openSoloStats(),
+      onCloseSoloStats: () => this.closeSoloStats(),
+      onClearSoloStats: () => this.clearSoloStats(),
       onOpenGuide: () => {
         this.guideReturnState = this.state === 'paused' ? 'paused' : 'landing';
         this.openScreen('guide');
@@ -344,6 +394,11 @@ class SikeKarGame {
       },
       onConfirmRoadBlocker: (x, z, spanAxis) => {
         this.skills.confirmRoadBlocker(x, z, spanAxis, this.world, this.player, (trauma) =>
+          this.chaseCam.addTrauma(trauma),
+        );
+      },
+      onConfirmTarBomb: (x, z) => {
+        this.skills.confirmTarBomb(x, z, this.world, this.player, (trauma) =>
           this.chaseCam.addTrauma(trauma),
         );
       },
@@ -439,16 +494,24 @@ class SikeKarGame {
     );
     if (inviteRoomCode.length === 4) {
       this.openMultiplayerEntry(inviteRoomCode);
-    } else if (!hasSeenTutorial()) {
-      this.ui.queueFirstVisitTutorial();
+    } else {
+      if (!hasSeenTutorial()) {
+        this.ui.queueFirstVisitTutorial();
+      }
+      if (!hasSeenPatchNotes()) {
+        this.ui.queuePatchNotesAutoOpen();
+      }
     }
 
     window.__SIKE_KAR_DEBUG__ = () => ({
+      version: GAME_VERSION,
       state: this.state,
       sessionMode: this.sessionMode,
       tutorialOpen: this.ui.isTutorialOpen(),
       tutorialSlide: this.ui.getTutorialSlideIndex(),
       tutorialPausedSolo: this.tutorialPausedSolo,
+      patchNotesOpen: this.ui.isPatchNotesOpen(),
+      soloStatsOpen: this.ui.isSoloStatsOpen(),
       mpRoomCode: this.mp.getRoom()?.code ?? null,
       mpRivalsCount: this.remotePlayers.getRivalCount(),
       fps: Math.round(this.fps),
@@ -570,6 +633,10 @@ class SikeKarGame {
 
       const code = e.code;
 
+      if (this.ui.isMobileGateOpen()) {
+        return;
+      }
+
       if (this.ui.isTutorialOpen()) {
         if (code === 'Escape') {
           e.preventDefault();
@@ -586,6 +653,22 @@ class SikeKarGame {
           this.ui.stepTutorial(-1);
         } else if (code === 'Space') {
           e.preventDefault();
+        }
+        return;
+      }
+
+      if (this.ui.isPatchNotesOpen()) {
+        if (code === 'Escape') {
+          e.preventDefault();
+          this.closePatchNotes();
+        }
+        return;
+      }
+
+      if (this.ui.isSoloStatsOpen()) {
+        if (code === 'Escape') {
+          e.preventDefault();
+          this.closeSoloStats();
         }
         return;
       }
@@ -609,19 +692,17 @@ class SikeKarGame {
         }
         if (this.state === 'playing') {
           this.pauseGame();
-        } else if (this.state === 'paused' && !this.ui.isMobileGateOpen()) {
+        } else if (this.state === 'paused') {
           this.resumeGame();
         }
       } else if (code === 'KeyP') {
         if (this.state === 'playing') {
           this.pauseGame();
-        } else if (this.state === 'paused' && !this.ui.isMobileGateOpen()) {
+        } else if (this.state === 'paused') {
           this.resumeGame();
         }
       } else if (code === 'KeyN') {
         this.toggleMute();
-      } else if (this.ui.isMobileGateOpen()) {
-        return;
       } else if (code === 'KeyM' && this.state === 'playing') {
         this.ui.toggleFullMap();
       } else if (code === 'KeyB' && this.state === 'playing') {
@@ -781,13 +862,63 @@ class SikeKarGame {
         this.score += msg.bonusScore;
         this.bus.emit('scoreChanged', { score: this.score, delta: 0 });
       },
+      onFarePenalty: (msg) => {
+        if (!this.isMpMatchActive()) return;
+        const localId = this.mp.getPlayerId();
+        if (localId && msg.playerId === localId) {
+          this.objectives.setMpFaresCompleted(msg.faresDone);
+          this.bus.emit('popup', {
+            text: '3 DEATHS! -1 FARE PENALTY',
+            tone: 'danger',
+          });
+        } else {
+          const rivalName =
+            this.mp.getRoom()?.players.find((p) => p.id === msg.playerId)?.name ?? 'RIVAL';
+          this.bus.emit('popup', {
+            text: `${rivalName.toUpperCase()} LOST 1 FARE (3 DEATHS)`,
+            tone: 'gold',
+          });
+        }
+      },
       onCrateGranted: (msg) => {
         if (this.sessionMode !== 'multiplayer') return;
         this.items.setMpInventory(msg.itemId, msg.ammo, true);
+        if (msg.crateId === -1) {
+          this.skills.markScavengerCrateUsed();
+          this.fx.spawnSkillVfx('scavenger', this.player.position);
+          this.fx.spawnOverheadSkillIcon('scavenger', () => this.player.position);
+        }
       },
       onItemInventory: (msg) => {
         if (this.sessionMode !== 'multiplayer') return;
         this.items.setMpInventory(msg.itemId, msg.ammo, false);
+      },
+      onItemArming: (msg) => {
+        if (!this.isMpMatchActive()) return;
+        const localId = this.mp.getPlayerId();
+        const isLocal = localId !== null && msg.playerId === localId;
+        if (!isLocal && !this.remotePlayers.isRivalVisible(msg.playerId)) {
+          return;
+        }
+        const rivalPos = isLocal ? this.player.position : this.remotePlayers.getRivalPosition(msg.playerId);
+        const nearLocal =
+          isLocal || (rivalPos !== null && rivalPos.distanceTo(this.player.position) <= 32);
+        this.items.onMpItemArming(
+          msg.playerId,
+          isLocal,
+          msg.itemId,
+          msg.durationMs,
+          nearLocal,
+          isLocal
+            ? () => this.player.position
+            : () => this.remotePlayers.getRivalPosition(msg.playerId),
+        );
+      },
+      onItemArmCancelled: (msg) => {
+        if (!this.isMpMatchActive()) return;
+        const localId = this.mp.getPlayerId();
+        const isLocal = localId !== null && msg.playerId === localId;
+        this.items.onMpItemArmCancelled(msg.playerId, isLocal);
       },
       onItemUsed: (msg) => {
         if (!this.isMpMatchActive()) {
@@ -795,6 +926,7 @@ class SikeKarGame {
         }
         const localId = this.mp.getPlayerId();
         const isLocalOrigin = localId !== null && msg.playerId === localId;
+        this.items.onMpItemArmCancelled(msg.playerId, isLocalOrigin);
         if (
           !isLocalOrigin &&
           msg.itemId === 'rocket' &&
@@ -802,6 +934,7 @@ class SikeKarGame {
         ) {
           return;
         }
+        const localRoomPlayer = this.mp.getRoom()?.players.find((p) => p.id === msg.playerId);
         this.items.spawnRemoteItemFx(
           msg.itemId,
           msg.x,
@@ -812,6 +945,16 @@ class SikeKarGame {
           this.player,
           (trauma) => this.chaseCam.addTrauma(trauma),
           isLocalOrigin,
+          isLocalOrigin ? this.skills.isScavengerActive() : localRoomPlayer?.skillId === 'scavenger',
+        );
+      },
+      onSkillStateSync: (msg) => {
+        if (!this.isMpMatchActive()) return;
+        this.skills.applyAuthoritativeSync(
+          msg.charges,
+          msg.maxCharges,
+          msg.cooldownMsLeft,
+          msg.maxCooldownMs,
         );
       },
       onSkillUsed: (msg) => {
@@ -831,7 +974,11 @@ class SikeKarGame {
           jump: 'jump',
           time_trace: 'time_trace',
           tar_start: 'tar',
+          thingyan_splash: 'thingyan_splash',
+          police_disguise: 'police_disguise',
           apex_drifter: 'godlike_drifter',
+          brute: 'brute',
+          guardian_detonate: 'guardian',
         };
         const mappedSkill = skillMap[msg.action];
         if (!mappedSkill) return;
@@ -855,9 +1002,20 @@ class SikeKarGame {
           this.sound.playTimeWarp();
         } else if (msg.action === 'tar_start' && dist <= 45) {
           this.sound.playImpact(0.35);
+        } else if (msg.action === 'thingyan_splash' && dist <= 55) {
+          this.fx.spawnWaterCone(rivalPos, msg.yaw, 14.0, (38 * Math.PI) / 180);
+          this.sound.playWaterSplash();
+        } else if (msg.action === 'police_disguise' && dist <= 55) {
+          this.sound.playDisguisePuff();
         } else if (msg.action === 'apex_drifter' && dist <= 55) {
           this.fx.spawnBoostBurst(rivalPos, true);
           this.sound.playBoost(true);
+        } else if (msg.action === 'brute' && dist <= 55) {
+          this.sound.playImpact(0.75);
+          if (dist < 14) this.chaseCam.addTrauma(0.24);
+        } else if (msg.action === 'guardian_detonate' && dist <= 55) {
+          this.sound.playExplosionBoom();
+          if (dist < 14) this.chaseCam.addTrauma(0.35);
         }
       },
       onTarSpawned: (msg) => {
@@ -888,6 +1046,49 @@ class SikeKarGame {
           );
         }
       },
+      onTarBombSpawned: (msg) => {
+        if (!this.isMpMatchActive()) return;
+        this.world.spawnTarBombTelegraph(
+          msg.x,
+          msg.z,
+          msg.delaySec,
+          msg.radius,
+          msg.durationSec,
+          0,
+        );
+        const localId = this.mp.getPlayerId();
+        if (localId && msg.ownerId === localId) return;
+        const dropPos = new THREE.Vector3(msg.x, 0, msg.z);
+        if (dropPos.distanceTo(this.player.position) <= 75) {
+          this.fx.spawnSkillVfx('tar_bomb', dropPos);
+          if (dropPos.distanceTo(this.player.position) <= 60) {
+            this.sound.playTarBombDrop();
+          }
+        }
+        if (this.remotePlayers.getRivalPosition(msg.ownerId)) {
+          this.fx.spawnOverheadSkillIcon('tar_bomb', () =>
+            this.remotePlayers.getRivalPosition(msg.ownerId),
+          );
+        }
+      },
+      onTarCleared: (msg) => {
+        if (!this.isMpMatchActive()) return;
+        this.world.clearTarInCone(msg.x, msg.z, msg.yaw, msg.reach, msg.halfAngleRad);
+      },
+      onOilSlickSpawned: (msg) => {
+        if (!this.isMpMatchActive()) return;
+        const localId = this.mp.getPlayerId();
+        const isOwner = Boolean(localId && msg.ownerId === localId);
+        this.world.spawnOilSlick(
+          msg.x,
+          msg.z,
+          msg.radius,
+          msg.durationSec,
+          isOwner ? 1.0 : 0,
+          isOwner,
+          msg.y ?? 0,
+        );
+      },
       onPlayerHit: (msg) => {
         if (!this.isMpMatchActive()) {
           return;
@@ -900,6 +1101,16 @@ class SikeKarGame {
             this.skills.disableFor(jamSec, this.player);
           }
 
+          if (msg.spinoutSec && msg.spinoutSec > 0) {
+            if (this.player.triggerSpinout(msg.spinoutSec)) {
+              this.sound.playOilSlip();
+              this.fx.spawnImpactBurst(this.player.position, 10);
+              this.chaseCam.addTrauma(0.28);
+              this.bus.emit('popup', { text: msg.label, tone: 'danger' });
+            }
+            return;
+          }
+
           if (msg.damage === 0 && msg.slowSec === 0 && jamSec > 0) {
             this.fx.spawnImpactBurst(this.player.position, 10);
             this.chaseCam.addTrauma(0.25);
@@ -907,18 +1118,26 @@ class SikeKarGame {
             return;
           }
 
+          const slowFrac =
+            msg.source === 'thingyan_splash'
+              ? 0.55
+              : msg.source === 'jammer'
+                ? 0.4
+                : 0.45;
           const applied = this.player.applyMpSabotageHit(
             msg.impulseX,
             msg.impulseZ,
             msg.damage,
             msg.slowSec,
-            msg.source === 'jammer' ? 0.4 : 0.45,
+            slowFrac,
           );
           if (applied) {
             this.fx.spawnImpactBurst(this.player.position, 14);
             this.chaseCam.addTrauma(0.45);
             if (msg.source === 'jammer') {
               this.sound.playEmpJammer();
+            } else if (msg.source === 'thingyan_splash') {
+              this.sound.playWaterSplash();
             } else {
               this.sound.playImpact(0.85);
             }
@@ -928,19 +1147,26 @@ class SikeKarGame {
         }
 
         const rivalPos = this.remotePlayers.getRivalPosition(msg.targetId);
-        const jamOnly = msg.damage === 0 && (msg.disableSkillSec ?? 0) > 0;
+        const statusOnly = msg.damage === 0;
         if (rivalPos && rivalPos.distanceTo(this.player.position) <= 55) {
-          this.fx.spawnImpactBurst(rivalPos, jamOnly ? 10 : 14);
+          this.fx.spawnImpactBurst(rivalPos, statusOnly ? 10 : 14);
           this.bus.emit('floatingText', {
             worldPos: rivalPos.clone().add(new THREE.Vector3(0, 2.0, 0)),
-            text: jamOnly ? 'JAMMED!' : `-${Math.round(msg.damage)}`,
+            text:
+              msg.damage > 0
+                ? `-${Math.round(msg.damage)}`
+                : msg.spinoutSec
+                  ? 'SPINOUT!'
+                  : msg.source === 'thingyan_splash'
+                    ? 'SPLASHED!'
+                    : 'JAMMED!',
             kind: 'damage',
           });
         }
         if (localId && msg.attackerId === localId) {
-          if (jamOnly) {
+          if (statusOnly) {
             this.chaseCam.addTrauma(0.2);
-            this.bus.emit('popup', { text: 'RIVAL ABILITIES DISABLED!', tone: 'gold' });
+            this.bus.emit('popup', { text: msg.label, tone: 'gold' });
           } else {
             this.sound.playImpact(0.7);
             this.chaseCam.addTrauma(0.25);
@@ -965,12 +1191,13 @@ class SikeKarGame {
           this.bus.emit('bustedChanged', { progress: 0 });
           this.player.setWreckedLocked(true);
           this.skills.cancelActiveOnWreck(this.player);
+          this.items.cancelLocalArming(localId);
           this.items.clearMpPendingUse();
           this.objectives.dropMpPassengerOnWreck(this.player);
           this.ui.setMpRespawnBanner(true, this.mpRespawnReasonLabel, this.mpRespawnSecLeft);
           this.fx.spawnImpactBurst(this.player.position, 18);
           this.chaseCam.addTrauma(0.55);
-          this.bus.emit('popup', { text: 'BUSTED! RESPAWNING IN 3s', tone: 'danger' });
+          this.bus.emit('popup', { text: 'BUSTED! RESPAWNING...', tone: 'danger' });
         } else {
           this.bus.emit('popup', { text: 'RIVAL BUSTED BY POLICE!', tone: 'gold' });
         }
@@ -1040,6 +1267,7 @@ class SikeKarGame {
       },
       onMatchEnded: (msg) => {
         if (this.sessionMode !== 'multiplayer') return;
+        const localId = this.mp.getPlayerId();
         this.mpRespawning = false;
         this.mpRespawnSecLeft = 0;
         this.mpBustedProgress = 0;
@@ -1048,6 +1276,7 @@ class SikeKarGame {
         this.skills.setMultiplayerHook(null);
         this.skills.cancelActiveOnWreck(this.player);
         this.ui.closeFullMap();
+        this.items.cancelLocalArming(localId ?? 'local');
         this.items.clearMpPendingUse();
         this.police.reset();
         this.ui.setMpRespawnBanner(false);
@@ -1057,7 +1286,6 @@ class SikeKarGame {
         this.ui.syncRemoteNameplates([]);
         this.remotePlayers.clear();
 
-        const localId = this.mp.getPlayerId();
         const myStanding = msg.standings.find((s) => s.id === localId);
         this.state = 'gameover';
         this.ui.setGameState('gameover', {
@@ -1143,7 +1371,12 @@ class SikeKarGame {
     const room = this.mp.getRoom();
     const fareTarget = room?.fareTarget ?? 5;
 
-    this.objectives.syncSharedPickups(raceState.pickups);
+    this.objectives.syncSharedPickups(
+      raceState.pickups,
+      raceState.droppedPickups ?? [],
+      raceState.pickupChannels ?? [],
+      localId,
+    );
     this.items.syncSharedCrates(raceState.crates);
     this.remotePlayers.syncRaceStates(raceState.players);
     this.ui.renderMpScoreboard(raceState.players, localId, fareTarget);
@@ -1164,11 +1397,15 @@ class SikeKarGame {
         this.bus.emit('scoreChanged', { score: this.score, delta: 0 });
       }
       if (me.respawning && this.mpRespawning) {
-        this.mpRespawnSecLeft = Math.min(this.mpRespawnSecLeft, me.respawnMsLeft / 1000);
+        this.mpRespawnSecLeft = me.respawnMsLeft / 1000;
+        this.ui.setMpRespawnBanner(true, this.mpRespawnReasonLabel, this.mpRespawnSecLeft);
       }
       this.mpBustedProgress = me.respawning ? 0 : (me.bustedProgress ?? 0);
       this.bus.emit('bustedChanged', { progress: this.mpBustedProgress });
       this.skills.setRoleModelWantedSec(me.respawning ? 0 : (me.roleModelWantedSec ?? 0));
+      if (me.guardianShield !== undefined && !me.respawning) {
+        this.player.syncGuardianShield(me.guardianShield);
+      }
     }
 
     for (const p of raceState.players) {
@@ -1209,6 +1446,8 @@ class SikeKarGame {
     this.survivalTime = 0;
     this.survivalScoreAccum = 0;
     this.peakHeat = 1;
+    this.soloDeathsCount = 0;
+    this.soloDeathSources = {};
     this.nearestActiveCopDist = Infinity;
     this.waitingForInput = false;
     this.graceTimer = 0;
@@ -1237,11 +1476,19 @@ class SikeKarGame {
     this.police.reset();
     this.ui.closeFullMap();
     this.items.resetMultiplayer(raceState.crates);
-    this.objectives.resetMultiplayer(room.fareTarget, raceState.pickups, this.player);
+    this.objectives.resetMultiplayer(
+      room.fareTarget,
+      raceState.pickups,
+      this.player,
+      raceState.droppedPickups ?? [],
+      raceState.pickupChannels ?? [],
+      localId,
+    );
 
     const skillId = localPlayer?.skillId ?? this.settings.selectedSkill;
     this.settings.selectedSkill = skillId;
     this.saveAndEmitSettings();
+    this.player.setMultiplayerMode(true);
     this.player.configurePassive(skillId);
     this.skills.reset(skillId);
     this.skills.setMultiplayerHook((action, x, y, z, yaw, durationMs) => {
@@ -1302,6 +1549,7 @@ class SikeKarGame {
     this.lastScoreReportSentMs = 0;
     this.prevRoleModelWanted.clear();
     this.skills.setMultiplayerHook(null);
+    this.player.setMultiplayerMode(false);
     this.player.configurePassive(this.getSoloEffectiveSkill());
     this.skills.reset(this.getSoloEffectiveSkill());
     this.police.reset();
@@ -1348,6 +1596,7 @@ class SikeKarGame {
     this.lastScoreReportSentMs = 0;
     this.prevRoleModelWanted.clear();
     this.skills.setMultiplayerHook(null);
+    this.player.setMultiplayerMode(false);
     this.player.configurePassive(this.getSoloEffectiveSkill());
     this.skills.reset(this.getSoloEffectiveSkill());
     this.police.reset();
@@ -1399,6 +1648,7 @@ class SikeKarGame {
     const soloSkill = this.getSoloEffectiveSkill();
     this.fx.reset();
     this.world.resetDynamicState();
+    this.player.setMultiplayerMode(false);
     this.player.configurePassive(soloSkill);
     this.player.reset();
     this.police.reset();
@@ -1441,6 +1691,8 @@ class SikeKarGame {
     this.survivalTime = 0;
     this.survivalScoreAccum = 0;
     this.peakHeat = 1;
+    this.soloDeathsCount = 0;
+    this.soloDeathSources = {};
     this.nearestActiveCopDist = Infinity;
     this.waitingForInput = true;
     this.graceTimer = 10;
@@ -1460,6 +1712,7 @@ class SikeKarGame {
     this.ui.closeFullMap();
     this.fx.reset();
     this.world.resetDynamicState();
+    this.player.setMultiplayerMode(false);
     this.player.configurePassive(soloSkill);
     this.player.reset();
     this.police.reset();
@@ -1467,7 +1720,7 @@ class SikeKarGame {
     this.skills.setMultiplayerHook(null);
     this.mpCopsSnapshot = [];
     this.mpBustedProgress = 0;
-    this.objectives.reset(requiredFares, this.player);
+    this.objectives.reset(requiredFares, this.player, soloSkill === 'street_smart');
     this.items.reset(this.settings.selectedMode);
     this.chaseCam.reset(this.player.position, this.player.yaw);
     this.ui.resetScoreDisplay();
@@ -1518,6 +1771,28 @@ class SikeKarGame {
     }
   }
 
+  private openPatchNotes(): void {
+    this.ui.openPatchNotes();
+  }
+
+  private closePatchNotes(): void {
+    markPatchNotesSeen();
+    this.ui.closePatchNotes();
+  }
+
+  private openSoloStats(): void {
+    this.ui.openSoloStats(loadSoloAnalyticsSummary());
+  }
+
+  private closeSoloStats(): void {
+    this.ui.closeSoloStats();
+  }
+
+  private clearSoloStats(): void {
+    clearSoloAnalytics();
+    this.ui.renderSoloStats(loadSoloAnalyticsSummary());
+  }
+
   private pauseGame(): void {
     if (this.state !== 'playing') return;
     this.tutorialPausedSolo = false;
@@ -1542,6 +1817,7 @@ class SikeKarGame {
     this.soloRespawning = false;
     this.soloRespawnSecLeft = 0;
     this.ui.setMpRespawnBanner(false);
+    this.items.cancelLocalArming('local');
     this.skills.cancelRoadBlockerTargeting();
     this.ui.closeFullMap();
     this.state = 'gameover';
@@ -1550,6 +1826,31 @@ class SikeKarGame {
     if (reason === 'survived') {
       this.score += 1000;
       this.sound.playJuke();
+    }
+    if (this.sessionMode === 'solo') {
+      if (reason === 'busted') {
+        this.recordSoloDeathSource('busted');
+      } else if (reason === 'out_of_bounds') {
+        this.recordSoloDeathSource('out_of_bounds');
+      } else if (reason === 'wrecked') {
+        this.recordSoloDeathSource(this.player.lastDamageSource);
+      }
+      recordSoloRun({
+        mode: this.settings.selectedMode,
+        survivalDurationSec: this.settings.survivalDuration,
+        difficulty: this.settings.soloDifficulty,
+        skillId: this.getSoloEffectiveSkill(),
+        reason,
+        score: this.score,
+        survivalTimeSec: this.survivalTime,
+        faresDone: this.objectives.faresCompleted,
+        faresRequired: this.objectives.requiredFares,
+        bestDrift: this.player.bestDriftScore,
+        copsJuked: this.police.copsJuked,
+        peakHeat: this.peakHeat,
+        deaths: this.soloDeathsCount,
+        deathSources: { ...this.soloDeathSources },
+      });
     }
     this.ui.setGameState('gameover', {
       score: this.score,
@@ -1638,6 +1939,11 @@ class SikeKarGame {
     return bestSpot;
   }
 
+  private recordSoloDeathSource(source: SoloDeathSource): void {
+    this.soloDeathsCount += 1;
+    this.soloDeathSources[source] = (this.soloDeathSources[source] ?? 0) + 1;
+  }
+
   private beginSoloRespawn(reasonLabel: string): void {
     const maxLives = livesForSoloDifficulty(this.settings.soloDifficulty);
     this.soloLivesLeft = Math.max(0, this.soloLivesLeft - 1);
@@ -1647,6 +1953,7 @@ class SikeKarGame {
     this.rightMouseDrift = false;
     this.player.setWreckedLocked(true);
     this.skills.cancelActiveOnWreck(this.player);
+    this.items.cancelLocalArming('local');
     this.ui.closeFullMap();
     this.objectives.dropSoloPassengerOnWreck(this.player);
     this.police.onPlayerRespawn();
@@ -1810,7 +2117,12 @@ class SikeKarGame {
 
     const isMp = this.sessionMode === 'multiplayer';
     const mpOverlayOpen = isMp && (this.state === 'paused' || this.state === 'settings');
-    const inputSuppressed = mpOverlayOpen || this.ui.isMobileGateOpen() || this.ui.isTutorialOpen();
+    const inputSuppressed =
+      mpOverlayOpen ||
+      this.ui.isMobileGateOpen() ||
+      this.ui.isTutorialOpen() ||
+      this.ui.isPatchNotesOpen() ||
+      this.ui.isSoloStatsOpen();
     const timeScale = isMp ? 1 : this.fx.getTimeScale();
     const dt = rawDt * timeScale;
     this.elapsedTime += dt;
@@ -1934,9 +2246,23 @@ class SikeKarGame {
         this.fx.spawnImpactBurst(pos, 6);
         this.chaseCam.addTrauma(0.1);
       },
-      onCrateShatter: (pos) => {
+      onCrateShatter: (pos, crateIndex) => {
         this.fx.spawnImpactBurst(pos, 14);
         this.chaseCam.addTrauma(0.24);
+        if (this.skills.canTriggerScavengerCrate(this.items.hasEquippedItem())) {
+          if (isMp) {
+            this.mp.sendScavengerCrateBreak(crateIndex);
+          } else if (this.items.grantScavengerItem(pos)) {
+            this.skills.markScavengerCrateUsed();
+            this.fx.spawnSkillVfx('scavenger', pos);
+            this.fx.spawnOverheadSkillIcon('scavenger', () => this.player.position);
+          }
+        }
+      },
+      onOilSlickTriggered: (pos) => {
+        this.sound.playOilSlip();
+        this.fx.spawnImpactBurst(pos, 10);
+        this.chaseCam.addTrauma(0.26);
       },
       onJumpLand: (pos) => {
         this.fx.spawnImpactBurst(pos, 8);
@@ -1948,9 +2274,6 @@ class SikeKarGame {
       },
       onApexDriftExit: (tier) => {
         this.skills.onApexDriftExit(tier, this.player, (trauma) => this.chaseCam.addTrauma(trauma));
-      },
-      onLaphetYayCollected: () => {
-        this.skills.reduceCooldownByFraction(0.4);
       },
       onSkidPoint: (wheels, intensity) => {
         this.fx.addSkidMarks(wheels, this.player.yaw, intensity);
@@ -2042,9 +2365,10 @@ class SikeKarGame {
         input.interactPressed,
         this.mpRespawning,
         {
-          onClaimPickup: (slotId) => this.mp.claimPickup(slotId),
+          onStartPickupChannel: (target) => this.mp.startPickupChannel(target),
           onCompleteDropoff: () => this.mp.completeDropoff(),
         },
+        this.skills.isStreetSmartActive(),
       );
       this.items.updateMultiplayer(
         dt,
@@ -2102,12 +2426,22 @@ class SikeKarGame {
           invisible: this.skills.isInvisible(),
           respawning: this.mpRespawning,
           protected: spawnProtected,
+          bruteActive: this.player.bruteActive,
+          policeDisguiseActive: this.skills.isPoliceDisguised(),
+          tollPassActive: this.items.isTollPassActive(),
           bellSeq: this.bellSeq,
         });
       }
     }
 
-    this.world.update(dt, this.elapsedTime, this.player.position);
+    const tollPassHolders: { x: number; z: number }[] = [];
+    if (this.items.isTollPassActive() && !isRespawning) {
+      tollPassHolders.push({ x: this.player.position.x, z: this.player.position.z });
+    }
+    if (isMp) {
+      tollPassHolders.push(...this.remotePlayers.getTollPassHolders());
+    }
+    this.world.update(dt, this.elapsedTime, this.player.position, tollPassHolders);
     if (
       (this.player.rocketTimer > 0 ||
         this.player.accelerateActive ||
@@ -2248,8 +2582,20 @@ class SikeKarGame {
           this.survivalTime >= this.settings.survivalDuration &&
           !this.objectives.isQuotaMet();
         if (lostOvertimePassenger) {
+          const deathSource: SoloDeathSource = outOfBounds
+            ? 'out_of_bounds'
+            : policeBusted
+              ? 'busted'
+              : this.player.lastDamageSource;
+          this.recordSoloDeathSource(deathSource);
           this.triggerGameOver('quota_missed');
         } else if (this.soloLivesLeft > 1) {
+          const deathSource: SoloDeathSource = outOfBounds
+            ? 'out_of_bounds'
+            : policeBusted
+              ? 'busted'
+              : this.player.lastDamageSource;
+          this.recordSoloDeathSource(deathSource);
           const label = outOfBounds ? 'CURFEW BREACH' : policeBusted ? 'BUSTED' : 'WRECKED';
           this.beginSoloRespawn(label);
         } else {
@@ -2264,13 +2610,14 @@ class SikeKarGame {
       this.mpRespawnReasonLabel = outOfBounds ? 'CURFEW BREACH' : 'WRECKED';
       this.player.setWreckedLocked(true);
       this.skills.cancelActiveOnWreck(this.player);
+      this.items.cancelLocalArming(this.mp.getPlayerId() ?? 'local');
       this.items.clearMpPendingUse();
       this.objectives.dropMpPassengerOnWreck(this.player);
       this.ui.setMpRespawnBanner(true, this.mpRespawnReasonLabel, this.mpRespawnSecLeft);
       this.fx.spawnImpactBurst(this.player.position, 18);
       this.chaseCam.addTrauma(0.55);
       this.bus.emit('popup', {
-        text: `${this.mpRespawnReasonLabel}! RESPAWNING IN 3s`,
+        text: `${this.mpRespawnReasonLabel}! RESPAWNING...`,
         tone: 'danger',
       });
       this.mp.reportWrecked(reason);

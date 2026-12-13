@@ -43,6 +43,13 @@ import {
   RoadBlockerSpanAxis,
   snapWorldPointToRoadBlocker,
 } from '../shared/townGeometry';
+import {
+  GAME_VERSION,
+  PATCH_NOTES,
+  SOLO_DEATH_SOURCES,
+  type SoloDeathSource,
+} from '../shared/version';
+import type { SoloAnalyticsSummary } from '../analytics/soloAnalytics';
 
 export interface CrateRadarMarker {
   x: number;
@@ -81,6 +88,11 @@ export interface UIActions {
   onOpenMultiplayer: () => void;
   onOpenTutorial: () => void;
   onCloseTutorial: () => void;
+  onOpenPatchNotes: () => void;
+  onClosePatchNotes: () => void;
+  onOpenSoloStats: () => void;
+  onCloseSoloStats: () => void;
+  onClearSoloStats: () => void;
   onOpenGuide: () => void;
   onCloseGuide: () => void;
   onOpenSettings: () => void;
@@ -102,6 +114,7 @@ export interface UIActions {
   onSetSkill: (skill: SkillId) => void;
   onActivateSkill: () => void;
   onConfirmRoadBlocker: (x: number, z: number, spanAxis: RoadBlockerSpanAxis) => void;
+  onConfirmTarBomb: (x: number, z: number) => void;
   onCancelRoadBlocker: () => void;
   onUseItem: () => void;
   onInteract: () => void;
@@ -134,6 +147,31 @@ const TUTORIAL_SLIDE_TITLES = [
   'MULTIPLAYER!',
 ] as const;
 
+const SOLO_DEATH_LABELS: Record<SoloDeathSource, string> = {
+  crash: 'CRASH',
+  cop: 'COP HIT',
+  busted: 'BUSTED',
+  out_of_bounds: 'CURFEW',
+};
+
+const SOLO_REASON_LABELS: Record<GameOverReason, string> = {
+  survived: 'EXTRACTED',
+  quota_missed: 'QUOTA MISSED',
+  wrecked: 'WRECKED',
+  busted: 'BUSTED',
+  out_of_bounds: 'CURFEW',
+  mp_match_over: 'MATCH OVER',
+};
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export class UIManager {
   private readonly root: HTMLElement;
   private readonly hudEl: HTMLElement;
@@ -157,9 +195,13 @@ export class UIManager {
   private readonly shieldBarEl: HTMLElement;
   private readonly healthPctEl: HTMLElement;
   private readonly shieldNumEl: HTMLElement;
+  private readonly teaHotBadgeEl: HTMLElement;
   private readonly gasMeterEl: HTMLElement;
   private readonly gasBarEl: HTMLElement;
   private readonly gasPctEl: HTMLElement;
+  private readonly tollPassMeterEl: HTMLElement;
+  private readonly tollPassBarEl: HTMLElement;
+  private readonly tollPassTimeEl: HTMLElement;
   private readonly farePillEl: HTMLElement;
   private readonly fareTextEl: HTMLElement;
   private readonly fareDwellEl: HTMLElement;
@@ -195,6 +237,7 @@ export class UIManager {
   private readonly hudSkillBadge: HTMLElement;
   private readonly hudInteractBtn: HTMLButtonElement;
   private readonly hudInteractLabel: HTMLElement;
+  private readonly hudInteractProgressEl: HTMLElement;
   private readonly soloLivesEl: HTMLElement;
 
   // Telemetry & Ping pills
@@ -236,6 +279,19 @@ export class UIManager {
   private tutorialSwipeStartY = 0;
   private tutorialSwipeActive = false;
 
+  private readonly patchNotesOverlayEl: HTMLElement;
+  private readonly patchNotesShellEl: HTMLElement;
+  private patchNotesReturnFocus: HTMLElement | null = null;
+  private patchNotesOpen = false;
+  private pendingAutoPatchNotes = false;
+
+  private readonly soloStatsOverlayEl: HTMLElement;
+  private readonly soloStatsShellEl: HTMLElement;
+  private readonly soloStatsBodyEl: HTMLElement;
+  private readonly soloStatsClearBtn: HTMLButtonElement;
+  private soloStatsReturnFocus: HTMLElement | null = null;
+  private soloStatsOpen = false;
+
   private readonly radarFrameEl: HTMLElement;
   private readonly minimapCanvas: HTMLCanvasElement;
   private readonly minimapCtx: CanvasRenderingContext2D;
@@ -251,9 +307,11 @@ export class UIManager {
   private readonly fullMapConfirmBtn: HTMLButtonElement;
   private readonly fullMapCancelBtn: HTMLButtonElement;
   private fullMapOpen = false;
-  private fullMapMode: 'view' | 'road_blocker' = 'view';
+  private fullMapMode: 'view' | 'road_blocker' | 'tar_bomb' = 'view';
   private pendingBlocker: RoadBlockerPlacement | null = null;
   private hoverBlocker: RoadBlockerPlacement | null = null;
+  private pendingTarBomb: { x: number; z: number } | null = null;
+  private hoverTarBomb: { x: number; z: number } | null = null;
   private fullMapWarnTimeout: number | undefined;
   private mapZoom = 1;
   private mapCenterX = 0;
@@ -389,9 +447,13 @@ export class UIManager {
     this.shieldBarEl = this.q('#hud-shield-bar');
     this.healthPctEl = this.q('#hud-health-pct');
     this.shieldNumEl = this.q('#hud-shield-num');
+    this.teaHotBadgeEl = this.q('#hud-tea-hot');
     this.gasMeterEl = this.q('#hud-gas-meter');
     this.gasBarEl = this.q('#hud-gas-bar');
     this.gasPctEl = this.q('#hud-gas-pct');
+    this.tollPassMeterEl = this.q('#hud-toll-pass');
+    this.tollPassBarEl = this.q('#hud-toll-pass-bar');
+    this.tollPassTimeEl = this.q('#hud-toll-pass-time');
     this.farePillEl = this.q('#hud-fare-pill');
     this.fareTextEl = this.q('#hud-fare-text');
     this.fareDwellEl = this.q('#hud-fare-dwell');
@@ -427,6 +489,7 @@ export class UIManager {
     this.hudSkillBadge = this.q('#hud-skill-badge');
     this.hudInteractBtn = this.q('#hud-interact-btn') as HTMLButtonElement;
     this.hudInteractLabel = this.q('#hud-interact-label');
+    this.hudInteractProgressEl = this.q('#hud-interact-progress');
     this.soloLivesEl = this.q('#hud-solo-lives');
 
     this.hudTelemetryEl = this.q('#hud-telemetry');
@@ -460,6 +523,13 @@ export class UIManager {
     this.tutorialBackBtn = this.q('#btn-tut-back') as HTMLButtonElement;
     this.tutorialNextBtn = this.q('#btn-tut-next') as HTMLButtonElement;
     this.tutorialSkipBtn = this.q('#btn-tut-skip') as HTMLButtonElement;
+
+    this.patchNotesOverlayEl = this.q('#screen-patch-notes');
+    this.patchNotesShellEl = this.q('.patch-notes-shell');
+    this.soloStatsOverlayEl = this.q('#screen-solo-stats');
+    this.soloStatsShellEl = this.q('.solo-stats-shell');
+    this.soloStatsBodyEl = this.q('#solo-stats-body');
+    this.soloStatsClearBtn = this.q('#btn-solo-stats-clear') as HTMLButtonElement;
 
     this.radarFrameEl = this.q('.radar-frame');
     this.minimapCanvas = this.q('#minimap') as HTMLCanvasElement;
@@ -541,6 +611,7 @@ export class UIManager {
 
     const allSkillIds = Object.keys(SKILLS_CATALOG) as SkillId[];
     const activeSkillIds = allSkillIds.filter((id) => !isPassiveSkill(id));
+    const soloActiveSkillIds = activeSkillIds.filter((id) => !isMpOnlySkill(id));
     const passiveSkillIds = allSkillIds.filter((id) => isPassiveSkill(id));
     const soloPassiveSkillIds = passiveSkillIds.filter((id) => !isMpOnlySkill(id));
 
@@ -556,7 +627,7 @@ export class UIManager {
           return `
             <button type="button" class="skill-pick-btn" data-skill="${s.id}" data-kind="${s.kind}" aria-label="${s.name}">
               <div class="medallion-frame" data-skill="${s.id}" data-kind="${s.kind}">
-                <img class="skill-pick-img" src="${s.icon}" alt="${s.name}" />
+                <img class="skill-pick-img" src="${s.icon}" alt="${s.name}" onerror="this.style.opacity='0.35'" />
                 ${renderChargeChip(s.maxCharges)}
               </div>
               <span class="skill-pick-title">${s.name}</span>
@@ -565,7 +636,7 @@ export class UIManager {
         })
         .join('');
 
-    const activeSkillButtonsHtml = renderSetupSkillButtons(activeSkillIds);
+    const activeSkillButtonsHtml = renderSetupSkillButtons(soloActiveSkillIds);
     const soloPassiveButtonsHtml = renderSetupSkillButtons(soloPassiveSkillIds);
 
     const renderGuideSkillRows = (ids: SkillId[]): string =>
@@ -645,6 +716,29 @@ export class UIManager {
 
     const mpFareButtonsHtml = FARE_TARGET_OPTIONS.map(
       (n) => `<button type="button" class="dur-btn mp-fare-btn" data-mp-fare="${n}">${n} FARES</button>`,
+    ).join('');
+
+    const patchNotesHtml = PATCH_NOTES.map(
+      (release) => `
+        <article class="patch-release-card">
+          <div class="patch-release-head">
+            <strong class="patch-release-headline">${escapeHtml(release.version)} · ${escapeHtml(release.headline)}</strong>
+            <span class="patch-release-date">${escapeHtml(release.date)}</span>
+          </div>
+          ${release.sections
+            .map(
+              (sec) => `
+                <section class="patch-section">
+                  <h3 class="patch-section-title">${escapeHtml(sec.title)}</h3>
+                  <ul class="patch-list">
+                    ${sec.items.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}
+                  </ul>
+                </section>
+              `,
+            )
+            .join('')}
+        </article>
+      `,
     ).join('');
 
     return `
@@ -757,8 +851,18 @@ export class UIManager {
           </div>
         </div>
 
-        <!-- Bottom Center: Unified HP Meter (+ Inline Guardian Shield) & Conditional Gas Bar -->
+        <!-- Bottom Center: Situational Interact/Boarding Prompt (PC) + HP / Gas / Toll Meters -->
         <div class="hud-bottom-center" id="hud-bottom-center">
+          <button type="button" class="hud-interact-btn" id="hud-interact-btn" title="Pickup / Dropoff Passenger (F)">
+            <span class="interact-row">
+              <span class="interact-prefix">PRESS</span>
+              <span class="interact-key">F</span>
+              <span class="interact-label" id="hud-interact-label">TO BOARD PASSENGER</span>
+            </span>
+            <span class="interact-progress-track" aria-hidden="true">
+              <span class="interact-progress" id="hud-interact-progress"></span>
+            </span>
+          </button>
           <div class="hp-meter" id="hud-hp-meter">
             <span class="hp-tag">HP</span>
             <div class="hp-track">
@@ -767,19 +871,19 @@ export class UIManager {
             </div>
             <span class="hp-num" id="hud-health-pct">100</span>
             <span class="hp-shield-num hidden" id="hud-shield-num">+0</span>
+            <span class="hp-tea-hot hidden" id="hud-tea-hot">+10/s</span>
           </div>
           <div class="gas-meter hidden" id="hud-gas-meter" data-state="ready">
             <span class="gas-tag">GAS</span>
             <div class="gas-track"><div class="gas-fill" id="hud-gas-bar"></div></div>
             <span class="gas-num" id="hud-gas-pct">100%</span>
           </div>
+          <div class="toll-pass-meter hidden" id="hud-toll-pass">
+            <span class="toll-pass-tag">TOLL PASS</span>
+            <div class="toll-pass-track"><div class="toll-pass-fill" id="hud-toll-pass-bar"></div></div>
+            <span class="toll-pass-num" id="hud-toll-pass-time">10.0s</span>
+          </div>
         </div>
-
-        <!-- Interact Prompt (Desktop always visible dimmed, Mobile shown when in zone) -->
-        <button type="button" class="hud-interact-btn" id="hud-interact-btn" title="Pickup / Dropoff Passenger (F)">
-          <span class="interact-key">F</span>
-          <span class="interact-label" id="hud-interact-label">INTERACT</span>
-        </button>
 
         <!-- Bottom Right (Desktop): Item + Skill Slots + Speed/Drift Readout -->
         <div class="hud-bottom-right desktop-only">
@@ -851,7 +955,10 @@ export class UIManager {
           <div class="ticket-header">
             <img class="landing-crest" src="/assets/ui/crest.webp" alt="Sike-Kar Crest" />
             <div class="landing-title-block">
-              <span class="ticket-kicker">THREE-WHEEL ARCADE PURSUIT</span>
+              <div class="landing-kicker-row">
+                <span class="ticket-kicker">THREE-WHEEL ARCADE PURSUIT</span>
+                <button type="button" class="version-pill" id="btn-landing-version" title="View Patch Notes">${GAME_VERSION}</button>
+              </div>
               <h1 class="ticket-h1">SIKE-KAR DRIFT</h1>
             </div>
           </div>
@@ -861,9 +968,13 @@ export class UIManager {
               <button type="button" class="t-btn t-btn-primary t-btn-lg" id="btn-landing-play">PLAY</button>
               <button type="button" class="t-btn t-btn-jade t-btn-lg" id="btn-landing-mp">MULTIPLAYER</button>
             </div>
-            <button type="button" class="t-btn t-btn-tutorial" id="btn-landing-tutorial">TUTORIAL</button>
-            <div class="ticket-sub-btns">
+            <div class="landing-utility-row">
+              <button type="button" class="t-btn t-btn-tutorial" id="btn-landing-tutorial">TUTORIAL</button>
+              <button type="button" class="t-btn t-btn-patch" id="btn-landing-patch-notes">WHAT'S NEW</button>
+            </div>
+            <div class="ticket-sub-btns ticket-sub-btns-3">
               <button type="button" class="t-btn" id="btn-landing-guide">GUIDE</button>
+              <button type="button" class="t-btn" id="btn-landing-stats">STATS</button>
               <button type="button" class="t-btn" id="btn-landing-settings">SETTINGS</button>
             </div>
           </div>
@@ -1071,7 +1182,7 @@ export class UIManager {
                   <img class="guide-thumb" src="/assets/ui/passenger.webp" alt="" />
                   <div class="guide-row-copy">
                     <div class="guide-row-head"><strong>PASSENGER FARES</strong><span class="guide-tag">PRESS F · +500</span></div>
-                    <p>Enter a gold Pickup ring and press F (or tap PICK UP) to board instantly—adding real sidecar weight! Drive to the jade Dropoff beacon and press F for +500 score and -25% skill cooldown.</p>
+                    <p>Enter a gold Pickup ring and press F (or tap PICK UP) to board (2s channel; 1s with Street Smart in MP)—adding real sidecar weight! Drive to the jade Dropoff beacon and press F for +500 score and -25% skill cooldown.</p>
                   </div>
                 </div>
                 <div class="guide-row-item">
@@ -1093,8 +1204,8 @@ export class UIManager {
                 <div class="guide-row-item">
                   <img class="guide-thumb" src="/assets/ui/laphet-yay.webp" alt="Laphet Yay" />
                   <div class="guide-row-copy">
-                    <div class="guide-row-head"><strong>LAPHET YAY CUP</strong><span class="guide-tag">+25 HP · -40% CD / +40% GAS</span></div>
-                    <p>Tea cups restore +25 HP (+12.5 HP for The Brute) and shave 40% off your active spell cooldown (or refill +40% gas for Accelerate). The Grand Tea Shop spawns a fresh cup every 8s.</p>
+                    <div class="guide-row-head"><strong>LAPHET YAY CUP</strong><span class="guide-tag">+50 HP / 5s · HOT</span></div>
+                    <p>Tea cups heal +10 HP/s for 5s (+50 HP total, or +25 HP for The Brute). Taking combat, hazard, or heavy-wall damage interrupts the heal (minor wall scrapes do not). Grants no cooldown reduction.</p>
                   </div>
                 </div>
               </div>
@@ -1106,8 +1217,8 @@ export class UIManager {
                 <div class="guide-row-item">
                   <img class="guide-thumb" src="/assets/ui/repair-wrench.webp" alt="Repair Garage" />
                   <div class="guide-row-copy">
-                    <div class="guide-row-head"><strong>TOWN DISTRICTS</strong><span class="guide-tag">8 LANDMARKS</span></div>
-                    <p>Park in the Southwest Repair Garage for 5s for a full HP restore. Explore the 3D Flyover overpass, SE Open Drift Arena, Market Plaza, Heritage Monument, Banyan Park, Grand Tea Shop, and North Police HQ.</p>
+                    <div class="guide-row-head"><strong>TOWN DISTRICTS</strong><span class="guide-tag">8 LANDMARKS · 60s GARAGE CD</span></div>
+                    <p>Park in the Southwest Repair Garage for 5s for a full HP restore (60s cooldown). All road items hold 1 charge with a 1s mobile arming windup and will not overwrite a held item. Pickups take 2s to board (contested when 2+ rivals enter in MP).</p>
                   </div>
                 </div>
               </div>
@@ -1177,6 +1288,7 @@ export class UIManager {
             <span><strong>PC</strong>: WASD/Arrows Drive · Space / Right-Click Drift (or Accel + Drift) · E Skill · Q Item · F Pickup/Drop · B Bell · C Rear · M Map · N Mute</span>
             <span><strong>MOBILE</strong>: Joy (Omni-Stick + Accel + Drift) · Buttons (Pedals + Accel + [↞ ◀ ▶ ↠]) · Tap/Pinch Map</span>
           </div>
+          <div class="shell-version-footer" id="settings-version">${GAME_VERSION}</div>
         </div>
       </section>
 
@@ -1192,6 +1304,7 @@ export class UIManager {
             <button type="button" class="t-btn" id="btn-pause-guide">GUIDE</button>
             <button type="button" class="t-btn t-btn-danger" id="btn-pause-home">BACK TO HOME</button>
           </div>
+          <div class="shell-version-footer" id="pause-version">${GAME_VERSION}</div>
         </div>
       </section>
 
@@ -1344,6 +1457,22 @@ export class UIManager {
                       <img src="/assets/skills/road-blocker.webp" alt="Road Blocker" draggable="false" />
                       <span>Blocker</span>
                     </div>
+                    <div class="tut-skill-chip">
+                      <img src="/assets/skills/thingyan-splash.webp" alt="Thingyan Splash" draggable="false" />
+                      <span>Splash</span>
+                    </div>
+                    <div class="tut-skill-chip">
+                      <img src="/assets/skills/tar-bomb.webp" alt="Tar-Bomb" draggable="false" />
+                      <span>Tar-Bomb</span>
+                    </div>
+                    <div class="tut-skill-chip">
+                      <img src="/assets/skills/police-disguise.webp" alt="Police Disguise" draggable="false" />
+                      <span>Disguise</span>
+                    </div>
+                    <div class="tut-skill-chip">
+                      <img src="/assets/skills/guardian.webp" alt="The Guardian" draggable="false" />
+                      <span>Guardian</span>
+                    </div>
                   </div>
                 </div>
 
@@ -1354,8 +1483,8 @@ export class UIManager {
                   <p class="tut-ability-copy">Works automatically throughout the match or when certain conditions are met</p>
                   <div class="tut-icon-showcase is-passive">
                     <div class="tut-skill-chip">
-                      <img src="/assets/skills/guardian.webp" alt="The Guardian" draggable="false" />
-                      <span>Guardian</span>
+                      <img src="/assets/skills/role-model.webp" alt="The Role Model" draggable="false" />
+                      <span>Role Model</span>
                     </div>
                     <div class="tut-skill-chip">
                       <img src="/assets/skills/godlike-drifter.webp" alt="Apex Drifter" draggable="false" />
@@ -1368,6 +1497,18 @@ export class UIManager {
                     <div class="tut-skill-chip">
                       <img src="/assets/skills/flash.webp" alt="The Flash" draggable="false" />
                       <span>Flash</span>
+                    </div>
+                    <div class="tut-skill-chip">
+                      <img src="/assets/skills/street-smart.webp" alt="Street Smart" draggable="false" />
+                      <span>Street Smart</span>
+                    </div>
+                    <div class="tut-skill-chip">
+                      <img src="/assets/skills/adrenaline.webp" alt="Adrenaline" draggable="false" />
+                      <span>Adrenaline</span>
+                    </div>
+                    <div class="tut-skill-chip">
+                      <img src="/assets/skills/scavenger.webp" alt="Scavenger" draggable="false" />
+                      <span>Scavenger</span>
                     </div>
                   </div>
                 </div>
@@ -1413,13 +1554,21 @@ export class UIManager {
                       <img src="/assets/items/rocket.webp" alt="Rocket" draggable="false" />
                       <span>Rocket</span>
                     </div>
+                    <div class="tut-item-chip">
+                      <img src="/assets/items/oil-slick.webp" alt="Oil Slick" draggable="false" />
+                      <span>Oil Slick</span>
+                    </div>
+                    <div class="tut-item-chip">
+                      <img src="/assets/items/toll-pass.webp" alt="Toll Pass" draggable="false" />
+                      <span>Toll Pass</span>
+                    </div>
                   </div>
                 </div>
 
                 <div class="tut-map-row">
                   <div class="tut-map-copy">
                     <strong class="tut-map-tag is-tea">TEA &amp; OBSTACLES</strong>
-                    <p>Crashes drain HP. Grab <strong>Tea Cups</strong> to heal and reduce active ability cooldowns</p>
+                    <p>Crashes drain HP. Grab <strong>Tea Cups</strong> to heal over 5s (heavy hits interrupt it)</p>
                   </div>
                   <div class="tut-tea-visual">
                     <div class="tut-tea-badge">
@@ -1515,6 +1664,51 @@ export class UIManager {
               <button type="button" class="tut-dot" data-tut-dot="5" aria-label="Slide 6: Multiplayer"></button>
             </div>
             <button type="button" class="t-btn t-btn-primary t-btn-sm tut-next-btn" id="btn-tut-next">NEXT</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- What's New / Patch Notes Modal -->
+      <section
+        class="overlay-screen modal-overlay hidden"
+        id="screen-patch-notes"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="patch-notes-title"
+      >
+        <div class="ticket-shell patch-notes-shell" tabindex="-1">
+          <div class="modal-topbar">
+            <span class="version-pill version-pill-static">${GAME_VERSION}</span>
+            <h2 class="tut-title" id="patch-notes-title">WHAT'S NEW</h2>
+            <button type="button" class="t-btn t-btn-sm modal-close-x" id="btn-patch-notes-x" aria-label="Close patch notes">&times;</button>
+          </div>
+          <div class="patch-notes-body" id="patch-notes-body">
+            ${patchNotesHtml}
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="t-btn t-btn-primary" id="btn-patch-notes-close">GOT IT!</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Solo Run Stats Modal -->
+      <section
+        class="overlay-screen modal-overlay hidden"
+        id="screen-solo-stats"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="solo-stats-title"
+      >
+        <div class="ticket-shell solo-stats-shell" tabindex="-1">
+          <div class="modal-topbar">
+            <span class="version-pill version-pill-static">SOLO TELEMETRY</span>
+            <h2 class="tut-title" id="solo-stats-title">RUN STATS</h2>
+            <button type="button" class="t-btn t-btn-sm modal-close-x" id="btn-solo-stats-x" aria-label="Close run stats">&times;</button>
+          </div>
+          <div class="solo-stats-body" id="solo-stats-body"></div>
+          <div class="modal-footer solo-stats-footer">
+            <button type="button" class="t-btn t-btn-danger t-btn-sm" id="btn-solo-stats-clear">CLEAR STATS</button>
+            <button type="button" class="t-btn t-btn-primary t-btn-sm" id="btn-solo-stats-close">CLOSE</button>
           </div>
         </div>
       </section>
@@ -1630,8 +1824,40 @@ export class UIManager {
     this.q('#btn-landing-play').addEventListener('click', () => this.actions.onOpenSetup());
     this.q('#btn-landing-mp').addEventListener('click', () => this.actions.onOpenMultiplayer());
     this.q('#btn-landing-tutorial').addEventListener('click', () => this.actions.onOpenTutorial());
+    this.q('#btn-landing-version').addEventListener('click', () => this.actions.onOpenPatchNotes());
+    this.q('#btn-landing-patch-notes').addEventListener('click', () =>
+      this.actions.onOpenPatchNotes(),
+    );
+    this.q('#btn-landing-stats').addEventListener('click', () => this.actions.onOpenSoloStats());
     this.q('#btn-landing-guide').addEventListener('click', () => this.actions.onOpenGuide());
     this.q('#btn-landing-settings').addEventListener('click', () => this.actions.onOpenSettings());
+
+    this.q('#btn-patch-notes-x').addEventListener('click', () => this.actions.onClosePatchNotes());
+    this.q('#btn-patch-notes-close').addEventListener('click', () =>
+      this.actions.onClosePatchNotes(),
+    );
+    this.patchNotesOverlayEl.addEventListener('click', (e) => {
+      if (e.target === this.patchNotesOverlayEl) {
+        this.actions.onClosePatchNotes();
+      }
+    });
+    this.patchNotesOverlayEl.addEventListener('keydown', (e) => {
+      if (!this.patchNotesOpen || e.key !== 'Tab') return;
+      this.trapDialogFocus(this.patchNotesOverlayEl, this.patchNotesShellEl, e);
+    });
+
+    this.q('#btn-solo-stats-x').addEventListener('click', () => this.actions.onCloseSoloStats());
+    this.q('#btn-solo-stats-close').addEventListener('click', () => this.actions.onCloseSoloStats());
+    this.soloStatsClearBtn.addEventListener('click', () => this.actions.onClearSoloStats());
+    this.soloStatsOverlayEl.addEventListener('click', (e) => {
+      if (e.target === this.soloStatsOverlayEl) {
+        this.actions.onCloseSoloStats();
+      }
+    });
+    this.soloStatsOverlayEl.addEventListener('keydown', (e) => {
+      if (!this.soloStatsOpen || e.key !== 'Tab') return;
+      this.trapDialogFocus(this.soloStatsOverlayEl, this.soloStatsShellEl, e);
+    });
 
     this.hudTutorialBtn.addEventListener('click', () => this.actions.onOpenTutorial());
     this.tutorialSkipBtn.addEventListener('click', () => this.actions.onCloseTutorial());
@@ -1700,7 +1926,7 @@ export class UIManager {
     });
     this.tutorialOverlayEl.addEventListener('keydown', (e) => {
       if (!this.tutorialOpen || e.key !== 'Tab') return;
-      this.trapTutorialFocus(e);
+      this.trapDialogFocus(this.tutorialOverlayEl, this.tutorialShellEl, e);
     });
 
     this.q('#btn-setup-back').addEventListener('click', () => this.actions.onBackToLanding());
@@ -1754,8 +1980,10 @@ export class UIManager {
       btn.addEventListener('click', () => this.actions.onSelectMpColor(colorId));
     }
     for (const [skillId, btn] of this.mpSkillBtns) {
-      btn.addEventListener('click', () => this.actions.onSelectMpSkill(skillId));
-      btn.addEventListener('mouseenter', () => this.renderMpSkillCaption(skillId));
+      btn.addEventListener('click', () => {
+        this.renderMpSkillCaption(skillId);
+        this.actions.onSelectMpSkill(skillId);
+      });
     }
     for (const [fare, btn] of this.mpFareBtns) {
       btn.addEventListener('click', () => this.actions.onSetFareTarget(fare));
@@ -1829,7 +2057,6 @@ export class UIManager {
     }
     for (const [skillId, btn] of this.skillSelectBtns) {
       btn.addEventListener('click', () => this.actions.onSetSkill(skillId));
-      btn.addEventListener('mouseenter', () => this.renderSkillCaption(skillId));
     }
 
     this.muteToggleBtn.addEventListener('click', () => this.actions.onToggleMute());
@@ -2001,12 +2228,22 @@ export class UIManager {
       }
 
       if (this.isRoadBlockerTargetMode() && e.pointerType !== 'touch') {
-        this.hoverBlocker = getCanvasSnap(e);
+        if (this.fullMapMode === 'tar_bomb') {
+          const worldPt = this.fullMapToWorld(pt.x, pt.y);
+          const cx = Math.max(-WORLD_HALF_SIZE + 6, Math.min(WORLD_HALF_SIZE - 6, worldPt.x));
+          const cz = Math.max(-WORLD_HALF_SIZE + 6, Math.min(WORLD_HALF_SIZE - 6, worldPt.z));
+          this.hoverTarBomb = { x: cx, z: cz };
+          this.hoverBlocker = null;
+        } else {
+          this.hoverBlocker = getCanvasSnap(e);
+          this.hoverTarBomb = null;
+        }
       }
     });
 
     this.fullMapCanvas.addEventListener('pointerleave', () => {
       this.hoverBlocker = null;
+      this.hoverTarBomb = null;
     });
 
     this.fullMapCanvas.addEventListener('pointerdown', (e) => {
@@ -2064,27 +2301,52 @@ export class UIManager {
         !this.didMapDrag &&
         !this.wasPinching
       ) {
-        const snapped = getCanvasSnap(e);
-        if (snapped) {
-          const now = performance.now();
-          const isDoubleTap =
-            now - this.lastTapAt <= 320 &&
-            Math.hypot(e.clientX - this.lastTapX, e.clientY - this.lastTapY) <= 24;
-          this.pendingBlocker = snapped;
-          this.fullMapConfirmBtn.disabled = false;
-          this.fullMapWarnEl.classList.add('hidden');
-          window.clearTimeout(this.fullMapWarnTimeout);
-          if (isDoubleTap) {
-            this.lastTapAt = 0;
-            this.confirmPendingRoadBlocker();
-          } else {
-            this.lastTapAt = now;
-            this.lastTapX = e.clientX;
-            this.lastTapY = e.clientY;
+        if (this.fullMapMode === 'tar_bomb') {
+          const pt = getCanvasCoords(e.clientX, e.clientY);
+          if (pt) {
+            const worldPt = this.fullMapToWorld(pt.x, pt.y);
+            const tx = Math.max(-WORLD_HALF_SIZE + 6, Math.min(WORLD_HALF_SIZE - 6, worldPt.x));
+            const tz = Math.max(-WORLD_HALF_SIZE + 6, Math.min(WORLD_HALF_SIZE - 6, worldPt.z));
+            const now = performance.now();
+            const isDoubleTap =
+              now - this.lastTapAt <= 320 &&
+              Math.hypot(e.clientX - this.lastTapX, e.clientY - this.lastTapY) <= 24;
+            this.pendingTarBomb = { x: tx, z: tz };
+            this.fullMapConfirmBtn.disabled = false;
+            this.fullMapWarnEl.classList.add('hidden');
+            window.clearTimeout(this.fullMapWarnTimeout);
+            if (isDoubleTap) {
+              this.lastTapAt = 0;
+              this.confirmPendingRoadBlocker();
+            } else {
+              this.lastTapAt = now;
+              this.lastTapX = e.clientX;
+              this.lastTapY = e.clientY;
+            }
           }
         } else {
-          this.lastTapAt = 0;
-          this.showFullMapWarning('TAP CLOSER TO A ROAD');
+          const snapped = getCanvasSnap(e);
+          if (snapped) {
+            const now = performance.now();
+            const isDoubleTap =
+              now - this.lastTapAt <= 320 &&
+              Math.hypot(e.clientX - this.lastTapX, e.clientY - this.lastTapY) <= 24;
+            this.pendingBlocker = snapped;
+            this.fullMapConfirmBtn.disabled = false;
+            this.fullMapWarnEl.classList.add('hidden');
+            window.clearTimeout(this.fullMapWarnTimeout);
+            if (isDoubleTap) {
+              this.lastTapAt = 0;
+              this.confirmPendingRoadBlocker();
+            } else {
+              this.lastTapAt = now;
+              this.lastTapX = e.clientX;
+              this.lastTapY = e.clientY;
+            }
+          } else {
+            this.lastTapAt = 0;
+            this.showFullMapWarning('TAP CLOSER TO A ROAD');
+          }
         }
       }
       this.wasPinching = false;
@@ -2248,7 +2510,12 @@ export class UIManager {
   private syncTouchVisibility(): void {
     const isMobile = this.currentSettings?.platformMode === 'mobile';
     this.touchController.setVisible(
-      this.currentState === 'playing' && isMobile && !this.mobileGateOpen && !this.tutorialOpen,
+      this.currentState === 'playing' &&
+        isMobile &&
+        !this.mobileGateOpen &&
+        !this.tutorialOpen &&
+        !this.patchNotesOpen &&
+        !this.soloStatsOpen,
     );
   }
 
@@ -2347,6 +2614,18 @@ export class UIManager {
     ) {
       this.pendingFirstVisitTutorial = false;
       this.actions.onOpenTutorial();
+    } else if (
+      this.pendingAutoPatchNotes &&
+      !this.pendingFirstVisitTutorial &&
+      !nextGateOpen &&
+      !showFullscreenPrompt &&
+      this.currentState === 'landing' &&
+      !this.tutorialOpen &&
+      !this.patchNotesOpen &&
+      !this.soloStatsOpen
+    ) {
+      this.pendingAutoPatchNotes = false;
+      this.actions.onOpenPatchNotes();
     }
 
     // Auto-pause Solo runs when rotating back to portrait; keep MP world live underneath
@@ -2366,6 +2645,11 @@ export class UIManager {
 
   queueFirstVisitTutorial(): void {
     this.pendingFirstVisitTutorial = true;
+    this.evaluateMobilePrompts();
+  }
+
+  queuePatchNotesAutoOpen(): void {
+    this.pendingAutoPatchNotes = true;
     this.evaluateMobilePrompts();
   }
 
@@ -2394,25 +2678,200 @@ export class UIManager {
     if (returnFocus?.isConnected && returnFocus.offsetParent !== null) {
       returnFocus.focus({ preventScroll: true });
     }
+    this.evaluateMobilePrompts();
   }
 
-  /** Keep keyboard focus inside the open tutorial dialog while Tab cycles through it. */
-  private trapTutorialFocus(e: KeyboardEvent): void {
+  openPatchNotes(): void {
+    if (this.soloStatsOpen) {
+      this.closeSoloStats();
+    }
+    if (!this.patchNotesOpen) {
+      const active = document.activeElement;
+      this.patchNotesReturnFocus =
+        active instanceof HTMLElement && active !== document.body ? active : null;
+    }
+    this.pendingAutoPatchNotes = false;
+    this.patchNotesOpen = true;
+    this.patchNotesOverlayEl.classList.remove('hidden');
+    this.patchNotesShellEl.focus({ preventScroll: true });
+    this.syncTouchVisibility();
+  }
+
+  closePatchNotes(): void {
+    if (!this.patchNotesOpen) return;
+    this.patchNotesOpen = false;
+    this.patchNotesOverlayEl.classList.add('hidden');
+    const returnFocus = this.patchNotesReturnFocus;
+    this.patchNotesReturnFocus = null;
+    this.syncTouchVisibility();
+    if (returnFocus?.isConnected && returnFocus.offsetParent !== null) {
+      returnFocus.focus({ preventScroll: true });
+    }
+  }
+
+  isPatchNotesOpen(): boolean {
+    return this.patchNotesOpen;
+  }
+
+  openSoloStats(summary: SoloAnalyticsSummary): void {
+    if (this.patchNotesOpen) {
+      this.actions.onClosePatchNotes();
+    }
+    if (!this.soloStatsOpen) {
+      const active = document.activeElement;
+      this.soloStatsReturnFocus =
+        active instanceof HTMLElement && active !== document.body ? active : null;
+    }
+    this.soloStatsOpen = true;
+    this.renderSoloStats(summary);
+    this.soloStatsOverlayEl.classList.remove('hidden');
+    this.soloStatsShellEl.focus({ preventScroll: true });
+    this.syncTouchVisibility();
+  }
+
+  renderSoloStats(summary: SoloAnalyticsSummary): void {
+    this.soloStatsClearBtn.disabled = summary.totalRuns === 0;
+    if (summary.totalRuns === 0) {
+      this.soloStatsBodyEl.innerHTML = `
+        <div class="solo-empty-card">
+          <strong>NO SOLO RUNS RECORDED YET</strong>
+          <p>Finish or wreck in a Solo run to track your fares, win rate, favorite skill, and death breakdown.</p>
+        </div>
+      `;
+      return;
+    }
+
+    const winPct = Math.round(summary.winRate * 100);
+    const favSkillName = summary.favoriteSkillId
+      ? (SKILLS_CATALOG[summary.favoriteSkillId]?.name ?? summary.favoriteSkillId)
+      : '—';
+
+    const deathChipsHtml = SOLO_DEATH_SOURCES.map(
+      (src) =>
+        `<span class="solo-death-chip">${SOLO_DEATH_LABELS[src]}: ${summary.deathSources[src] ?? 0}</span>`,
+    ).join('');
+
+    const skillRowsHtml = (Object.entries(summary.bySkill) as [SkillId, NonNullable<SoloAnalyticsSummary['bySkill'][SkillId]>][])
+      .sort((a, b) => b[1].runs - a[1].runs || b[1].bestScore - a[1].bestScore)
+      .map(([skillId, stats]) => {
+        const meta = SKILLS_CATALOG[skillId];
+        const name = meta ? meta.name : skillId;
+        const icon = meta ? meta.icon : '/assets/skills/boom.webp';
+        return `
+          <div class="solo-skill-row">
+            <img class="solo-skill-icon" src="${escapeHtml(icon)}" alt="" />
+            <span class="solo-skill-name">${escapeHtml(name)}</span>
+            <span class="solo-skill-metrics">${stats.runs} RUNS · ${stats.wins} WIN · ${stats.totalFares} FARES · BEST ${stats.bestScore.toLocaleString()}</span>
+          </div>
+        `;
+      })
+      .join('');
+
+    const recentRunsHtml = summary.recentRuns
+      .slice(0, 10)
+      .map((run) => {
+        const meta = SKILLS_CATALOG[run.skillId];
+        const skillName = meta ? meta.name : run.skillId;
+        const badgeCls = run.outcome === 'win' ? 'is-win' : 'is-loss';
+        const badgeText = run.outcome === 'win' ? 'WIN' : 'END';
+        const modeLabel =
+          run.mode === 'survival'
+            ? `SURV ${Math.round(run.survivalDurationSec / 60)}M`
+            : 'INFINITE';
+        const reasonLabel = SOLO_REASON_LABELS[run.reason] ?? run.reason.toUpperCase();
+        const timeSec = Math.round(run.survivalTimeSec);
+        return `
+          <div class="solo-run-row">
+            <span class="solo-run-badge ${badgeCls}">${badgeText}</span>
+            <div class="solo-run-main">
+              <span class="solo-run-title">${escapeHtml(modeLabel)} (${escapeHtml(run.difficulty.toUpperCase())}) · ${escapeHtml(skillName)}</span>
+              <span class="solo-run-meta">${escapeHtml(reasonLabel)} · ${run.faresDone} Fares · ${timeSec}s · Heat ${run.peakHeat} · ${run.deaths} Deaths</span>
+            </div>
+            <span class="solo-run-score">${run.score.toLocaleString()}</span>
+          </div>
+        `;
+      })
+      .join('');
+
+    this.soloStatsBodyEl.innerHTML = `
+      <div class="solo-kpi-grid">
+        <div class="solo-kpi-card">
+          <span class="solo-kpi-label">RUNS</span>
+          <strong class="solo-kpi-value">${summary.totalRuns}</strong>
+          <span class="solo-kpi-sub">${summary.wins}W / ${summary.losses}L</span>
+        </div>
+        <div class="solo-kpi-card">
+          <span class="solo-kpi-label">WIN RATE</span>
+          <strong class="solo-kpi-value">${winPct}%</strong>
+          <span class="solo-kpi-sub">Survival wins</span>
+        </div>
+        <div class="solo-kpi-card">
+          <span class="solo-kpi-label">BEST SCORE</span>
+          <strong class="solo-kpi-value">${summary.bestScore.toLocaleString()}</strong>
+          <span class="solo-kpi-sub">Top Solo run</span>
+        </div>
+        <div class="solo-kpi-card">
+          <span class="solo-kpi-label">TOTAL FARES</span>
+          <strong class="solo-kpi-value">${summary.totalFares}</strong>
+          <span class="solo-kpi-sub">Passengers</span>
+        </div>
+        <div class="solo-kpi-card">
+          <span class="solo-kpi-label">TOP SKILL</span>
+          <strong class="solo-kpi-value" title="${escapeHtml(favSkillName)}">${escapeHtml(favSkillName)}</strong>
+          <span class="solo-kpi-sub">Most picked</span>
+        </div>
+      </div>
+
+      <div>
+        <div class="solo-stats-subhead">DEATH BREAKDOWN (${summary.totalDeaths} TOTAL)</div>
+        <div class="solo-death-bar">${deathChipsHtml}</div>
+      </div>
+
+      <div>
+        <div class="solo-stats-subhead">BY SKILL</div>
+        <div class="solo-skill-list">${skillRowsHtml}</div>
+      </div>
+
+      <div>
+        <div class="solo-stats-subhead">RECENT RUNS (UP TO 10)</div>
+        <div class="solo-runs-list">${recentRunsHtml}</div>
+      </div>
+    `;
+  }
+
+  closeSoloStats(): void {
+    if (!this.soloStatsOpen) return;
+    this.soloStatsOpen = false;
+    this.soloStatsOverlayEl.classList.add('hidden');
+    const returnFocus = this.soloStatsReturnFocus;
+    this.soloStatsReturnFocus = null;
+    this.syncTouchVisibility();
+    if (returnFocus?.isConnected && returnFocus.offsetParent !== null) {
+      returnFocus.focus({ preventScroll: true });
+    }
+  }
+
+  isSoloStatsOpen(): boolean {
+    return this.soloStatsOpen;
+  }
+
+  /** Keep keyboard focus inside an open modal dialog while Tab cycles through it. */
+  private trapDialogFocus(overlayEl: HTMLElement, shellEl: HTMLElement, e: KeyboardEvent): void {
     const focusables = Array.from(
-      this.tutorialOverlayEl.querySelectorAll<HTMLElement>(
+      overlayEl.querySelectorAll<HTMLElement>(
         'button:not([disabled]), [href], input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])',
       ),
     ).filter((el) => el.offsetParent !== null);
     if (focusables.length === 0) {
       e.preventDefault();
-      this.tutorialShellEl.focus({ preventScroll: true });
+      shellEl.focus({ preventScroll: true });
       return;
     }
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
     const active = document.activeElement;
-    const activeInside = active instanceof HTMLElement && this.tutorialOverlayEl.contains(active);
-    if (e.shiftKey && (!activeInside || active === first || active === this.tutorialShellEl)) {
+    const activeInside = active instanceof HTMLElement && overlayEl.contains(active);
+    if (e.shiftKey && (!activeInside || active === first || active === shellEl)) {
       e.preventDefault();
       last.focus();
     } else if (!e.shiftKey && (!activeInside || active === last)) {
@@ -2558,33 +3017,64 @@ export class UIManager {
       }
     });
 
+    this.bus.on('teaHotChanged', ({ active, ratePerSec }) => {
+      this.hpMeterEl.classList.toggle('tea-hot', active);
+      this.teaHotBadgeEl.classList.toggle('hidden', !active);
+      if (active) {
+        this.teaHotBadgeEl.textContent = `+${Math.round(ratePerSec)}/s`;
+      }
+    });
+
     this.bus.on('fareChanged', (fare: FareHudState) => {
       this.farePillEl.classList.toggle('has-passenger', fare.hasPassenger);
       const quotaPrefix =
         fare.faresRequired > 0 ? `[${fare.faresDone}/${fare.faresRequired}] ` : `[${fare.faresDone}] `;
+      const dualTag =
+        fare.maxPassengers > 1 ? `(${fare.passengersAboard}/${fare.maxPassengers}) ` : '';
+      const boardSecLabel =
+        this.sessionMode === 'multiplayer' && this.currentSkillId === 'street_smart' ? '1s' : '2s';
 
+      const isMobile = this.currentSettings?.platformMode === 'mobile';
+      const isChanneling = !fare.channelContested && fare.channelProgress > 0;
       this.hudInteractBtn.classList.toggle('can-interact', fare.canInteract);
       this.hudInteractBtn.classList.toggle('mode-pickup', fare.interactAction === 'pickup');
       this.hudInteractBtn.classList.toggle('mode-dropoff', fare.interactAction === 'dropoff');
+      this.hudInteractBtn.classList.toggle('is-channeling', isChanneling);
+      this.hudInteractBtn.classList.toggle('is-contested', fare.channelContested);
 
-      if (fare.canInteract && fare.interactAction === 'pickup') {
-        this.hudInteractLabel.textContent = 'PICK UP';
-        this.fareTextEl.textContent = `${quotaPrefix}PRESS F TO PICK UP`;
-        this.fareDwellEl.style.width = '100%';
+      if (fare.channelContested) {
+        this.hudInteractLabel.textContent = isMobile ? 'CONTESTED!' : 'PICKUP CONTESTED!';
+        this.hudInteractProgressEl.style.width = '0%';
+        this.fareTextEl.textContent = `${quotaPrefix}${dualTag}PICKUP CONTESTED!`;
+        this.fareDwellEl.style.width = '0%';
+      } else if (isChanneling) {
+        const pct = Math.min(100, Math.round(fare.channelProgress * 100));
+        this.hudInteractLabel.textContent = isMobile ? `BOARDING... ${pct}%` : `BOARDING PASSENGER... ${pct}%`;
+        this.hudInteractProgressEl.style.width = `${pct}%`;
+        this.fareTextEl.textContent = `${quotaPrefix}${dualTag}BOARDING... ${pct}%`;
+        this.fareDwellEl.style.width = `${pct}%`;
+      } else if (fare.canInteract && fare.interactAction === 'pickup') {
+        this.hudInteractLabel.textContent = isMobile ? 'PICK UP' : `TO BOARD PASSENGER (${boardSecLabel})`;
+        this.hudInteractProgressEl.style.width = '0%';
+        this.fareTextEl.textContent = `${quotaPrefix}${dualTag}PRESS F TO BOARD (${boardSecLabel})`;
+        this.fareDwellEl.style.width = '0%';
       } else if (fare.canInteract && fare.interactAction === 'dropoff') {
-        this.hudInteractLabel.textContent = 'DROP OFF';
-        this.fareTextEl.textContent = `${quotaPrefix}PRESS F TO DROP OFF`;
+        this.hudInteractLabel.textContent = isMobile ? 'DROP OFF' : 'TO DROP OFF PASSENGER';
+        this.hudInteractProgressEl.style.width = '0%';
+        this.fareTextEl.textContent = `${quotaPrefix}${dualTag}PRESS F TO DROP OFF`;
         this.fareDwellEl.style.width = '100%';
       } else if (fare.hasPassenger) {
-        this.hudInteractLabel.textContent = 'INTERACT';
-        this.fareTextEl.textContent = `${quotaPrefix}DROP: ${fare.destinationName.toUpperCase()}`;
+        this.hudInteractLabel.textContent = 'TO INTERACT';
+        this.hudInteractProgressEl.style.width = '0%';
+        this.fareTextEl.textContent = `${quotaPrefix}${dualTag}DROP: ${fare.destinationName.toUpperCase()}`;
         this.fareDwellEl.style.width = '100%';
       } else {
-        this.hudInteractLabel.textContent = 'INTERACT';
+        this.hudInteractLabel.textContent = 'TO INTERACT';
+        this.hudInteractProgressEl.style.width = '0%';
         this.fareTextEl.textContent =
           this.sessionMode === 'multiplayer'
             ? `${quotaPrefix}${fare.destinationName.toUpperCase()}`
-            : `${quotaPrefix}PICKUP PASSENGER`;
+            : `${quotaPrefix}${dualTag}PICKUP PASSENGER`;
         this.fareDwellEl.style.width = '0%';
       }
     });
@@ -2593,13 +3083,14 @@ export class UIManager {
       const pct = Math.min(100, charge);
       this.driftBarEl.style.width = `${pct.toFixed(1)}%`;
       this.driftBarEl.dataset.tier = boostActive ? 'boost' : String(tier);
-      if (boostActive) {
+      if (this.currentSkillId === 'accelerate') {
+        this.driftStatusEl.textContent = boostActive ? 'NITRO ACTIVE' : 'NITRO GRIP READY';
+      } else if (boostActive) {
         this.driftStatusEl.textContent = 'TURBO BOOST!';
       } else if (isDrifting) {
         this.driftStatusEl.textContent = tier === 2 ? 'SUPER CHARGE!' : tier === 1 ? 'BOOST READY' : 'DRIFTING...';
       } else {
-        this.driftStatusEl.textContent =
-          this.currentSkillId === 'accelerate' ? 'ACCEL + DRIFT READY' : 'DRIFT READY';
+        this.driftStatusEl.textContent = 'DRIFT READY';
       }
     });
 
@@ -2673,13 +3164,21 @@ export class UIManager {
         skill.cooldownRemaining > 0;
       const passiveAlert = !isJammed && skill.isPassive && Boolean(skill.passiveAlert);
 
+      const isGuardian = skill.skillId === 'guardian';
+      const guardianReady = isGuardian && !isJammed && Boolean(skill.guardianDetonateReady);
+      const isGuardianCharging = isGuardian && !isJammed && !guardianReady;
+
       this.hudSkillSlot.dataset.skill = skill.skillId;
       this.hudSkillSlot.dataset.kind = skill.kind;
       this.hudSkillSlot.title = skill.isPassive
         ? skill.skillId === 'accelerate'
-          ? 'Accelerate (Passive · Hold Drift for Boost)'
+          ? 'Accelerate (Passive · Hold Accel for Nitro Grip)'
           : `${skill.name} (Passive)`
-        : 'Activate Skill (E)';
+        : isGuardian
+          ? guardianReady
+            ? 'Detonate Shield (E)'
+            : 'Build >10 Shield to Detonate'
+          : 'Activate Skill (E)';
       if (this.hudSkillImg.getAttribute('src') !== skill.icon) {
         this.hudSkillImg.src = skill.icon;
       }
@@ -2714,6 +3213,20 @@ export class UIManager {
         this.hudSkillBadge.classList.add('is-passive-badge');
         this.hudSkillBadge.classList.toggle('is-live', skill.activeRemaining > 0 || skill.isAccelerating);
         this.hudSkillBadge.classList.toggle('is-alert', passiveAlert);
+      } else if (isGuardian) {
+        if (skill.shield >= 25) {
+          this.hudSkillBadge.textContent = 'FULL BLAST';
+          this.hudSkillBadge.classList.remove('hidden', 'is-jammed', 'is-passive-badge', 'is-alert');
+          this.hudSkillBadge.classList.add('is-live');
+        } else if (guardianReady) {
+          this.hudSkillBadge.textContent = 'DETONATE';
+          this.hudSkillBadge.classList.remove('hidden', 'is-jammed', 'is-passive-badge', 'is-alert');
+          this.hudSkillBadge.classList.add('is-live');
+        } else {
+          this.hudSkillBadge.textContent = `SHD ${Math.floor(skill.shield)}/25`;
+          this.hudSkillBadge.classList.remove('hidden', 'is-live', 'is-jammed', 'is-passive-badge', 'is-alert');
+          cdPct = Math.max(0, Math.min(100, (1 - Math.min(10, skill.shield) / 10) * 100));
+        }
       } else if (skill.targetingActive) {
         this.hudSkillBadge.textContent = 'AIM';
         this.hudSkillBadge.classList.remove('hidden', 'is-jammed', 'is-passive-badge', 'is-alert');
@@ -2741,7 +3254,7 @@ export class UIManager {
       this.hudSkillSlot.classList.toggle('is-passive', skill.isPassive);
       this.hudSkillSlot.classList.toggle('is-passive-alert', passiveAlert);
       this.hudSkillSlot.classList.toggle('is-jammed', isJammed);
-      this.hudSkillSlot.classList.toggle('on-cooldown', isZeroChargeCd);
+      this.hudSkillSlot.classList.toggle('on-cooldown', isZeroChargeCd || isGuardianCharging);
       this.hudSkillSlot.classList.toggle('is-recharging', isRechargingPartial);
       this.hudSkillSlot.classList.toggle('is-active', isLive);
       this.hudSkillSlot.classList.toggle('hl-rammed-boost', !isJammed && skill.highlight === 'rammed_boost');
@@ -2783,9 +3296,11 @@ export class UIManager {
 
     this.bus.on('itemChanged', (item: ItemHudState) => {
       const hasItem = Boolean(item.itemId && item.ammo > 0);
+      const isArming = hasItem && item.armingRemaining > 0;
       this.hudItemSlot.dataset.item = hasItem && item.itemId ? item.itemId : '';
       this.hudItemSlot.classList.toggle('disabled', !hasItem);
       this.hudItemSlot.classList.toggle('has-item', hasItem);
+      this.hudItemSlot.classList.toggle('is-arming', isArming);
 
       if (hasItem && item.itemId) {
         if (this.hudItemImg.getAttribute('src') !== item.icon) {
@@ -2793,12 +3308,22 @@ export class UIManager {
         }
         this.hudItemImg.classList.remove('hidden');
         this.hudItemEmpty.classList.add('hidden');
-        this.hudItemCount.textContent = `×${item.ammo}`;
+        this.hudItemCount.textContent = isArming
+          ? `ARM ${item.armingRemaining.toFixed(1)}s`
+          : `×${item.ammo}`;
         this.hudItemCount.classList.remove('hidden');
       } else {
         this.hudItemImg.classList.add('hidden');
         this.hudItemEmpty.classList.remove('hidden');
         this.hudItemCount.classList.add('hidden');
+      }
+
+      const showTollPass = item.tollPassRemaining > 0.05;
+      this.tollPassMeterEl.classList.toggle('hidden', !showTollPass);
+      if (showTollPass) {
+        const frac = Math.max(0, Math.min(1, item.tollPassRemaining / Math.max(1, item.tollPassMax)));
+        this.tollPassBarEl.style.width = `${(frac * 100).toFixed(1)}%`;
+        this.tollPassTimeEl.textContent = `${item.tollPassRemaining.toFixed(1)}s`;
       }
 
       this.touchController.updateItemState(item);
@@ -2987,11 +3512,17 @@ export class UIManager {
         badge.classList.add('busy');
       }
 
+      const deathsEl = document.createElement('span');
+      const dCount = p.deathsTowardPenalty ?? 0;
+      deathsEl.className = `mp-sb-deaths${dCount >= 2 ? ' is-warn' : ''}`;
+      deathsEl.title = 'Deaths toward -1 fare penalty (every 3 deaths)';
+      deathsEl.textContent = `☠${dCount}/3`;
+
       const countEl = document.createElement('strong');
       countEl.className = 'mp-sb-fares';
       countEl.textContent = `${p.faresDone}/${fareTarget}`;
 
-      row.append(dot, nameEl, badge, countEl);
+      row.append(dot, nameEl, badge, deathsEl, countEl);
       this.mpScoreboardEl.appendChild(row);
     }
   }
@@ -3189,7 +3720,7 @@ export class UIManager {
   }
 
   getTouchInput(): TouchInputSnapshot {
-    if (this.mobileGateOpen || this.tutorialOpen) {
+    if (this.mobileGateOpen || this.tutorialOpen || this.patchNotesOpen || this.soloStatsOpen) {
       return { throttle: 0, brake: 0, steer: 0, drift: false, lookBack: false, accelHeld: false };
     }
     return this.touchController.sample();
@@ -3220,6 +3751,14 @@ export class UIManager {
 
     if (this.tutorialOpen && (state === 'gameover' || (state !== 'landing' && state !== 'playing'))) {
       this.actions.onCloseTutorial();
+    }
+    if (state !== 'landing') {
+      if (this.patchNotesOpen) {
+        this.actions.onClosePatchNotes();
+      }
+      if (this.soloStatsOpen) {
+        this.actions.onCloseSoloStats();
+      }
     }
 
     this.evaluateMobilePrompts();
@@ -3431,7 +3970,10 @@ export class UIManager {
   }
 
   isRoadBlockerTargetMode(): boolean {
-    return this.fullMapOpen && this.fullMapMode === 'road_blocker';
+    return (
+      this.fullMapOpen &&
+      (this.fullMapMode === 'road_blocker' || this.fullMapMode === 'tar_bomb')
+    );
   }
 
   openFullMapForRoadBlocker(): void {
@@ -3451,6 +3993,9 @@ export class UIManager {
     this.fullMapCanvas.classList.remove('is-dragging');
     this.pendingBlocker = null;
     this.hoverBlocker = null;
+    this.pendingTarBomb = null;
+    this.hoverTarBomb = null;
+    this.fullMapConfirmBtn.textContent = 'PLACE BARRIER [SPACE]';
     this.fullMapConfirmBtn.disabled = true;
     this.fullMapHintEl.textContent = 'DOUBLE-TAP ROAD TO PLACE · SPACE CONFIRM · DRAG/ZOOM';
     this.fullMapWarnEl.classList.add('hidden');
@@ -3460,8 +4005,47 @@ export class UIManager {
     this.fullMapOverlayEl.classList.remove('hidden');
   }
 
+  openFullMapForTarBomb(): void {
+    if (this.currentState !== 'playing') return;
+    this.fullMapOpen = true;
+    this.fullMapMode = 'tar_bomb';
+    this.mapZoom = 2.0;
+    this.mapCenterX = this.lastPlayerX;
+    this.mapCenterZ = this.lastPlayerZ;
+    this.clampMapCamera();
+    this.fullMapOpenedAt = performance.now();
+    this.overlayBackdropPointerDown = false;
+    this.activeMapPointers.clear();
+    this.didMapDrag = false;
+    this.wasPinching = false;
+    this.lastTapAt = 0;
+    this.fullMapCanvas.classList.remove('is-dragging');
+    this.pendingBlocker = null;
+    this.hoverBlocker = null;
+    this.pendingTarBomb = null;
+    this.hoverTarBomb = null;
+    this.fullMapConfirmBtn.textContent = 'DROP TAR-BOMB [SPACE]';
+    this.fullMapConfirmBtn.disabled = true;
+    this.fullMapHintEl.textContent = 'DOUBLE-TAP TARGET FOR TAR-BOMB (10m) · SPACE CONFIRM · DRAG/ZOOM';
+    this.fullMapWarnEl.classList.add('hidden');
+    window.clearTimeout(this.fullMapWarnTimeout);
+    this.fullMapConfirmBarEl.classList.remove('hidden');
+    this.fullMapOverlayEl.classList.add('is-target-mode');
+    this.fullMapOverlayEl.classList.remove('hidden');
+  }
+
   confirmPendingRoadBlocker(): boolean {
     if (!this.isRoadBlockerTargetMode()) return false;
+    if (this.fullMapMode === 'tar_bomb') {
+      if (!this.pendingTarBomb) {
+        this.showFullMapWarning('TAP A TARGET ON THE MAP FIRST');
+        return false;
+      }
+      const target = this.pendingTarBomb;
+      this.closeFullMap();
+      this.actions.onConfirmTarBomb(target.x, target.z);
+      return true;
+    }
     if (!this.pendingBlocker) {
       this.showFullMapWarning('SELECT A ROAD SEGMENT FIRST');
       return false;
@@ -3526,6 +4110,9 @@ export class UIManager {
     this.fullMapCanvas.classList.remove('is-dragging');
     this.pendingBlocker = null;
     this.hoverBlocker = null;
+    this.pendingTarBomb = null;
+    this.hoverTarBomb = null;
+    this.fullMapConfirmBtn.textContent = 'PLACE BARRIER [SPACE]';
     this.fullMapConfirmBtn.disabled = true;
     window.clearTimeout(this.fullMapWarnTimeout);
     this.fullMapWarnEl.classList.add('hidden');
@@ -3605,8 +4192,14 @@ export class UIManager {
     ctx.fillText(label, x, y + 0.6);
   }
 
-  private drawPersonPin(ctx: CanvasRenderingContext2D, x: number, y: number, r = 8): void {
-    ctx.fillStyle = '#e5a93b';
+  private drawPersonPin(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    r = 8,
+    isDropped = false,
+  ): void {
+    ctx.fillStyle = isDropped ? '#f97316' : '#e5a93b';
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.fill();
@@ -3891,7 +4484,7 @@ export class UIManager {
         if (obj.isDropoff) {
           this.drawFlagPin(ctx, ox, oy, 8);
         } else {
-          this.drawPersonPin(ctx, ox, oy, 8);
+          this.drawPersonPin(ctx, ox, oy, 8, Boolean(obj.isDropped));
         }
       }
     }
@@ -3921,10 +4514,17 @@ export class UIManager {
       }
     }
 
-    // 8. Remote Multiplayer Rivals inside radar
+    // 8. Remote Multiplayer Rivals inside radar (disguised rivals appear as standard police dots)
     for (const rival of rivals) {
       const [rx, ry] = toRadar(rival.x, rival.z);
       if (Math.hypot(rx - half, ry - half) > radius - 3) continue;
+      if (rival.disguisedAsPolice) {
+        ctx.fillStyle = '#64748b';
+        ctx.beginPath();
+        ctx.arc(rx, ry, 2.6, 0, Math.PI * 2);
+        ctx.fill();
+        continue;
+      }
       ctx.save();
       ctx.translate(rx, ry);
       ctx.rotate(playerYaw - rival.yaw);
@@ -3944,8 +4544,9 @@ export class UIManager {
 
     ctx.restore();
 
-    // Rim indicators for off-radar rivals
+    // Rim indicators for off-radar rivals (hide disguised rivals from rim indicator)
     for (const rival of rivals) {
+      if (rival.disguisedAsPolice) continue;
       const [rx, ry] = toRadar(rival.x, rival.z);
       const dx = rx - half;
       const dy = ry - half;
@@ -3977,7 +4578,7 @@ export class UIManager {
         if (obj.isDropoff) {
           this.drawFlagPin(ctx, mx, my, 6.2);
         } else {
-          this.drawPersonPin(ctx, mx, my, 6.2);
+          this.drawPersonPin(ctx, mx, my, 6.2, Boolean(obj.isDropped));
         }
       }
     }
@@ -4252,6 +4853,77 @@ export class UIManager {
       }
     }
 
+    // Active Tar-Bomb warning telegraphs & 10m tar zones
+    for (const tb of world.tarBombTelegraphs) {
+      const pc = this.worldToFullMap(tb.x, tb.z);
+      const rPx = Math.max(6, tb.radius * scale);
+      ctx.save();
+      ctx.fillStyle = 'rgba(124, 58, 237, 0.28)';
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(pc.x, pc.y, rPx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+    for (const p of world.tarPuddles) {
+      if (p.radius < 5) continue;
+      const pc = this.worldToFullMap(p.x, p.z);
+      const rPx = Math.max(6, p.radius * scale);
+      ctx.save();
+      ctx.fillStyle = 'rgba(29, 17, 43, 0.58)';
+      ctx.strokeStyle = 'rgba(168, 85, 247, 0.75)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(pc.x, pc.y, rPx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (this.fullMapMode === 'tar_bomb') {
+      const drawTarBombPreview = (pt: { x: number; z: number }, isPending: boolean) => {
+        const pc = this.worldToFullMap(pt.x, pt.z);
+        const rPx = Math.max(10, 10 * scale);
+        const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.01);
+        ctx.save();
+        if (isPending) {
+          ctx.fillStyle = 'rgba(124, 58, 237, 0.28)';
+          ctx.strokeStyle = `rgba(245, 158, 11, ${(0.65 + pulse * 0.35).toFixed(2)})`;
+          ctx.lineWidth = 2.6;
+          ctx.beginPath();
+          ctx.arc(pc.x, pc.y, rPx, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(pc.x, pc.y, rPx + 4 + pulse * 3, 0, Math.PI * 2);
+          ctx.strokeStyle = 'rgba(168, 85, 247, 0.7)';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        } else {
+          ctx.globalAlpha = 0.55;
+          ctx.fillStyle = 'rgba(124, 58, 237, 0.2)';
+          ctx.strokeStyle = '#f59e0b';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.arc(pc.x, pc.y, rPx, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.restore();
+      };
+
+      if (this.hoverTarBomb) {
+        drawTarBombPreview(this.hoverTarBomb, false);
+      }
+      if (this.pendingTarBomb) {
+        drawTarBombPreview(this.pendingTarBomb, true);
+      }
+    }
+
     // 7. Active Item Crates
     for (const crate of crates) {
       const p = this.worldToFullMap(crate.x, crate.z);
@@ -4262,7 +4934,11 @@ export class UIManager {
             ? '#d93829'
             : crate.itemId === 'jammer'
               ? '#38bdf8'
-              : '#ff6b2b';
+              : crate.itemId === 'oil_slick'
+                ? '#a855f7'
+                : crate.itemId === 'toll_pass'
+                  ? '#22c55e'
+                  : '#ff6b2b';
       ctx.save();
       ctx.translate(p.x, p.y);
       ctx.rotate(Math.PI / 4);
@@ -4280,7 +4956,7 @@ export class UIManager {
       if (obj.isDropoff) {
         this.drawFlagPin(ctx, p.x, p.y, 10);
       } else {
-        this.drawPersonPin(ctx, p.x, p.y, 10);
+        this.drawPersonPin(ctx, p.x, p.y, 10, Boolean(obj.isDropped));
       }
     }
 
@@ -4309,9 +4985,16 @@ export class UIManager {
       }
     }
 
-    // 9. Visible Multiplayer Rivals (stealth invisibles already filtered out)
+    // 9. Visible Multiplayer Rivals (stealth invisibles already filtered out; disguised rivals render as police dots)
     for (const rival of rivals) {
       const p = this.worldToFullMap(rival.x, rival.z);
+      if (rival.disguisedAsPolice) {
+        ctx.fillStyle = '#64748b';
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 3.8, 0, Math.PI * 2);
+        ctx.fill();
+        continue;
+      }
       ctx.save();
       ctx.translate(p.x, p.y);
       ctx.rotate(-rival.yaw);

@@ -2,7 +2,6 @@ import * as THREE from 'three';
 import {
   EventBus,
   POLICE_RADIUS,
-  SIKE_KAR_RADIUS,
   forwardFromYaw,
   normalizeAngle,
 } from '../types';
@@ -11,6 +10,9 @@ import { SikeKarController } from '../physics/SikeKarController';
 import { EffectsManager } from '../fx/EffectsManager';
 import { SoundEngine } from '../audio/SoundEngine';
 import type { PoliceUnitSnapshot } from '../shared/protocol';
+import { createPoliceCarMesh, disposePoliceCarMesh } from './PoliceCarMesh';
+
+export { createPoliceCarMesh };
 
 export interface PoliceUnit {
   mesh: THREE.Group;
@@ -26,12 +28,14 @@ export interface PoliceUnit {
   destroyed: boolean;
   respawnTimer: number;
   stunTimer: number;
+  blindTimer: number;
   stuckTimer: number;
   reverseTimer: number;
   smokeAccum: number;
   flankSign: number;
   tarExposure: number;
   crateSlowTimer: number;
+  oilSlickCooldownTimer: number;
   patrolGoalNodeId: number;
   patrolStallTimer: number;
   isChasing: boolean;
@@ -39,100 +43,10 @@ export interface PoliceUnit {
 }
 
 const POLICE_DETECT_RADIUS = 42;
-const POLICE_CHASE_PERSIST_SEC = 5.0;
+const POLICE_CHASE_PERSIST_SEC = 10.0;
 const PATROL_ARRIVAL_RADIUS = 12.0;
 const PATROL_MIN_GOAL_DIST = 110.0;
 const PATROL_STALL_SEC = 4.0;
-
-function createPoliceCarMesh(): {
-  mesh: THREE.Group;
-  wheels: THREE.Mesh[];
-  redBeacon: THREE.Mesh;
-  blueBeacon: THREE.Mesh;
-} {
-  const group = new THREE.Group();
-
-  const navyMat = new THREE.MeshStandardMaterial({ color: 0x162947, roughness: 0.4, metalness: 0.3 });
-  const whiteMat = new THREE.MeshStandardMaterial({ color: 0xf4f6f8, roughness: 0.45 });
-  const glassMat = new THREE.MeshStandardMaterial({ color: 0x1f2d3d, roughness: 0.15, metalness: 0.5 });
-  const tireMat = new THREE.MeshStandardMaterial({ color: 0x1a1a1d, roughness: 0.85 });
-  const chromeMat = new THREE.MeshStandardMaterial({ color: 0xd0d6de, roughness: 0.25, metalness: 0.85 });
-
-  const lower = new THREE.Mesh(new THREE.BoxGeometry(2.05, 0.72, 4.25), navyMat);
-  lower.position.y = 0.62;
-  lower.castShadow = true;
-  lower.receiveShadow = true;
-  group.add(lower);
-
-  const doors = new THREE.Mesh(new THREE.BoxGeometry(2.08, 0.56, 1.85), whiteMat);
-  doors.position.set(0, 0.64, 0.05);
-  group.add(doors);
-
-  const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.78, 0.64, 2.05), whiteMat);
-  cabin.position.set(0, 1.26, 0.2);
-  cabin.castShadow = true;
-  group.add(cabin);
-
-  const glass = new THREE.Mesh(new THREE.BoxGeometry(1.82, 0.48, 1.82), glassMat);
-  glass.position.set(0, 1.26, 0.2);
-  group.add(glass);
-
-  const bumper = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.36, 0.2), chromeMat);
-  bumper.position.set(0, 0.5, -2.18);
-  group.add(bumper);
-
-  const headMat = new THREE.MeshBasicMaterial({ color: 0xfff4c2 });
-  const hlL = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.16, 0.08), headMat);
-  hlL.position.set(-0.68, 0.68, -2.12);
-  const hlR = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.16, 0.08), headMat);
-  hlR.position.set(0.68, 0.68, -2.12);
-  group.add(hlL, hlR);
-
-  const barBase = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.1, 0.28), chromeMat);
-  barBase.position.set(0, 1.63, 0.15);
-  group.add(barBase);
-
-  const redBeacon = new THREE.Mesh(
-    new THREE.BoxGeometry(0.45, 0.16, 0.26),
-    new THREE.MeshStandardMaterial({
-      color: 0xff2b3a,
-      emissive: 0xff2b3a,
-      emissiveIntensity: 2.0,
-    }),
-  );
-  redBeacon.position.set(-0.3, 1.68, 0.15);
-  group.add(redBeacon);
-
-  const blueBeacon = new THREE.Mesh(
-    new THREE.BoxGeometry(0.45, 0.16, 0.26),
-    new THREE.MeshStandardMaterial({
-      color: 0x2b7fff,
-      emissive: 0x2b7fff,
-      emissiveIntensity: 0.2,
-    }),
-  );
-  blueBeacon.position.set(0.3, 1.68, 0.15);
-  group.add(blueBeacon);
-
-  const wheelGeo = new THREE.CylinderGeometry(0.36, 0.36, 0.24, 14);
-  wheelGeo.rotateZ(Math.PI / 2);
-  const wheelCoords: [number, number][] = [
-    [-0.98, -1.28],
-    [0.98, -1.28],
-    [-0.98, 1.28],
-    [0.98, 1.28],
-  ];
-  const wheels: THREE.Mesh[] = [];
-  for (const [wx, wz] of wheelCoords) {
-    const w = new THREE.Mesh(wheelGeo, tireMat);
-    w.position.set(wx, 0.36, wz);
-    w.castShadow = true;
-    group.add(w);
-    wheels.push(w);
-  }
-
-  return { mesh: group, wheels, redBeacon, blueBeacon };
-}
 
 export class PoliceManager {
   readonly units: PoliceUnit[] = [];
@@ -158,6 +72,7 @@ export class PoliceManager {
   reset(): void {
     for (const u of this.units) {
       this.scene.remove(u.mesh);
+      disposePoliceCarMesh(u.mesh);
     }
     this.units.length = 0;
     this.heatLevel = 1;
@@ -352,12 +267,14 @@ export class PoliceManager {
       destroyed: false,
       respawnTimer: 0,
       stunTimer: 0,
+      blindTimer: 0,
       stuckTimer: 0,
       reverseTimer: 0,
       smokeAccum: 0,
       flankSign: idxOffset % 2 === 0 ? 1 : -1,
       tarExposure: 0,
       crateSlowTimer: 0,
+      oilSlickCooldownTimer: 0,
       patrolGoalNodeId,
       patrolStallTimer: 0,
       isChasing: false,
@@ -454,6 +371,7 @@ export class PoliceManager {
           cop.destroyed = false;
           cop.hp = cop.maxHp;
           cop.stunTimer = 0;
+          cop.blindTimer = 0;
           cop.tarExposure = 0;
           cop.speed = 0;
           cop.isChasing = false;
@@ -474,17 +392,20 @@ export class PoliceManager {
       }
 
       if (cop.crateSlowTimer > 0) cop.crateSlowTimer = Math.max(0, cop.crateSlowTimer - dt);
+      if (cop.blindTimer > 0) cop.blindTimer = Math.max(0, cop.blindTimer - dt);
 
       const distToPlayer = cop.pos.distanceTo(player.position);
       const sameElevation = Math.abs(player.position.y - cop.pos.y) < 1.6;
+      const playerIgnored = playerInvisible || player.policeDisguiseActive;
 
       // Detection circle & 10s out-of-circle chase persistence
-      const inDetectCircle = !playerInvisible && sameElevation && distToPlayer <= POLICE_DETECT_RADIUS;
+      const inDetectCircle =
+        !playerIgnored && cop.blindTimer <= 0 && sameElevation && distToPlayer <= POLICE_DETECT_RADIUS;
       if (inDetectCircle) {
         cop.isChasing = true;
         cop.alertTimer = POLICE_CHASE_PERSIST_SEC;
       } else if (cop.isChasing) {
-        if (playerInvisible) {
+        if (playerIgnored || cop.blindTimer > 0) {
           cop.isChasing = false;
           cop.alertTimer = 0;
           cop.patrolGoalNodeId = this.pickWholeMapPatrolNode(cop.pos, this.getClaimedPatrolIds(cop));
@@ -510,6 +431,10 @@ export class PoliceManager {
       (cop.blueBeacon.material as THREE.MeshStandardMaterial).emissiveIntensity = redBright
         ? lowIntensity
         : highIntensity;
+
+      if (cop.oilSlickCooldownTimer > 0) {
+        cop.oilSlickCooldownTimer = Math.max(0, cop.oilSlickCooldownTimer - dt);
+      }
 
       // Stunned / Juked cop spins out and emits smoke
       if (cop.stunTimer > 0) {
@@ -539,8 +464,17 @@ export class PoliceManager {
       if (sameElevation && (cop.isChasing || distToPlayer < 15) && distToPlayer < nearestActiveDist) {
         nearestActiveDist = distToPlayer;
       }
-      if (!playerInvisible && sameElevation && distToPlayer < 5.5) {
+      if (!playerInvisible && !player.policeDisguiseActive && cop.blindTimer <= 0 && sameElevation && distToPlayer < 5.5) {
         copCatchingClose = true;
+      }
+
+      // Oil Slick spinout check for cops (1.5s, with 3.0s re-trigger cooldown)
+      if (
+        cop.oilSlickCooldownTimer <= 0 &&
+        this.world.checkOilSlickOverlap(cop.pos.x, cop.pos.z, cop.pos.y, false)
+      ) {
+        this.applyOilSlickSpinout(cop, 1.5);
+        continue;
       }
 
       // Tar slowdown on police car (20% up to 80%)
@@ -621,6 +555,11 @@ export class PoliceManager {
         cop.reverseTimer -= dt;
         cop.speed = THREE.MathUtils.lerp(cop.speed, -7.5, dt * 6);
         cop.yaw = normalizeAngle(cop.yaw - Math.sign(yawErr || 1) * 2.2 * dt);
+      } else if (cop.blindTimer > 0) {
+        const swerve = Math.sin(this.sirenFlashTimer * 5.2 + i * 1.9) * 2.1;
+        cop.yaw = normalizeAngle(cop.yaw + swerve * dt);
+        const targetSpd = maxCopSpeed * 0.58 * tarFactor;
+        cop.speed = THREE.MathUtils.lerp(cop.speed, targetSpd, dt * 3.0);
       } else {
         const turnRate = 2.65;
         const steer = THREE.MathUtils.clamp(yawErr * 2.2, -1, 1);
@@ -717,10 +656,11 @@ export class PoliceManager {
     }
 
     // Cop-vs-Player ramming collision
-    const hitDist = SIKE_KAR_RADIUS + POLICE_RADIUS;
-    if (!playerInvisible) {
+    const hitDist = player.getCollisionRadius() + POLICE_RADIUS;
+    const bruteActive = player.bruteActive && !player.passiveSuppressed;
+    if (!playerInvisible && !player.policeDisguiseActive) {
       for (const cop of this.units) {
-        if (cop.destroyed || cop.stunTimer > 0) continue;
+        if (cop.destroyed || cop.stunTimer > 0 || cop.blindTimer > 0) continue;
         if (Math.abs(player.position.y - cop.pos.y) >= 1.6) continue;
 
         const dx = player.position.x - cop.pos.x;
@@ -731,35 +671,52 @@ export class PoliceManager {
           const nx = dx / d;
           const nz = dz / d;
           const overlap = hitDist - d;
-          player.position.x += nx * overlap * 0.7;
-          player.position.z += nz * overlap * 0.7;
-          cop.pos.x -= nx * overlap * 0.3;
-          cop.pos.z -= nz * overlap * 0.3;
+          const playerPush = bruteActive ? 0.2 : 0.7;
+          const copPush = bruteActive ? 0.8 : 0.3;
+          player.position.x += nx * overlap * playerPush;
+          player.position.z += nz * overlap * playerPush;
+          cop.pos.x -= nx * overlap * copPush;
+          cop.pos.z -= nz * overlap * copPush;
 
           const relVx = player.velocity.x - cop.vel.x;
           const relVz = player.velocity.z - cop.vel.z;
           const impact = Math.max(0, -(relVx * nx + relVz * nz));
 
-          player.speed = Math.max(3, player.speed * 0.6);
-          player.velocity.x += nx * 7.5;
-          player.velocity.z += nz * 7.5;
+          if (bruteActive) {
+            player.speed = Math.max(4, player.speed * 0.9);
+            player.velocity.x += nx * 1.5;
+            player.velocity.z += nz * 1.5;
+            cop.speed = 18;
+            cop.yaw = Math.atan2(nx, nz);
+            cop.stunTimer = Math.max(cop.stunTimer, 1.4);
+            if (impact >= 4.5 || Math.abs(player.speed) >= 7.0) {
+              this.damageCop(cop, 35, onCameraTrauma);
+              this.sound.playImpact(0.9);
+              this.fx.spawnImpactBurst(cop.pos, 16);
+              onCameraTrauma(0.32);
+            }
+          } else {
+            player.speed = Math.max(3, player.speed * 0.6);
+            player.velocity.x += nx * 7.5;
+            player.velocity.z += nz * 7.5;
+            cop.speed *= 0.45;
+          }
           player.timeSincePoliceHit = 0;
-          cop.speed *= 0.45;
 
           const dmg = THREE.MathUtils.clamp(8 + impact * 0.55, 8, 18);
-          if (player.applyDamage(dmg)) {
+          if (player.applyDamage(dmg, false, true, false, 'cop')) {
             this.sound.playImpact(0.85);
             this.fx.spawnImpactBurst(player.position, 14);
             this.fx.triggerHitStop(70, 0.08);
-            onCameraTrauma(0.55);
-            this.bus.emit('popup', { text: 'RAMMED!', tone: 'danger' });
+            onCameraTrauma(bruteActive ? 0.24 : 0.55);
+            this.bus.emit('popup', { text: bruteActive ? 'BRUTE CLASH!' : 'RAMMED!', tone: bruteActive ? 'gold' : 'danger' });
           }
         }
       }
     }
 
     const prevBusted = this.bustedProgress;
-    if (!playerInvisible && copCatchingClose && Math.abs(player.speed) < 4.2) {
+    if (!playerInvisible && !player.policeDisguiseActive && copCatchingClose && Math.abs(player.speed) < 4.2) {
       this.bustedProgress = Math.min(100, this.bustedProgress + 38 * dt);
     } else {
       this.bustedProgress = Math.max(0, this.bustedProgress - 48 * dt);
@@ -769,6 +726,88 @@ export class PoliceManager {
     }
 
     return { nearestDist, nearestActiveDist, busted: this.bustedProgress >= 100 };
+  }
+
+  applyThingyanSplash(
+    origin: THREE.Vector3,
+    yaw: number,
+    reach = 14.0,
+    halfAngleRad = (38 * Math.PI) / 180,
+    blindSec = 3.5,
+  ): number {
+    const fwdX = -Math.sin(yaw);
+    const fwdZ = -Math.cos(yaw);
+    let blindedCount = 0;
+    for (const cop of this.units) {
+      if (cop.destroyed) continue;
+      if (Math.abs(cop.pos.y - origin.y) > 2.2) continue;
+      const dx = cop.pos.x - origin.x;
+      const dz = cop.pos.z - origin.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist > reach + 1.2) continue;
+      if (dist > 1.2) {
+        const dot = (dx * fwdX + dz * fwdZ) / dist;
+        const ang = Math.acos(THREE.MathUtils.clamp(dot, -1, 1));
+        if (ang > halfAngleRad + 0.16) continue;
+      }
+      cop.blindTimer = Math.max(cop.blindTimer, blindSec);
+      cop.isChasing = false;
+      cop.alertTimer = 0;
+      cop.patrolGoalNodeId = this.pickWholeMapPatrolNode(cop.pos, this.getClaimedPatrolIds(cop));
+      cop.patrolStallTimer = 0;
+      blindedCount += 1;
+      this.fx.spawnImpactBurst(cop.pos, 10);
+      this.bus.emit('floatingText', {
+        worldPos: cop.pos.clone().add(new THREE.Vector3(0, 2.0, 0)),
+        text: 'BLINDED!',
+        kind: 'hit_cop',
+      });
+    }
+    return blindedCount;
+  }
+
+  applyOilSlickSpinout(cop: PoliceUnit, spinSec = 1.5): void {
+    if (cop.destroyed || cop.stunTimer > 0 || cop.oilSlickCooldownTimer > 0) return;
+    cop.stunTimer = Math.max(cop.stunTimer, spinSec);
+    cop.oilSlickCooldownTimer = Math.max(cop.oilSlickCooldownTimer, spinSec + 1.5);
+    cop.isChasing = false;
+    cop.alertTimer = 0;
+    this.fx.spawnImpactBurst(cop.pos, 12);
+    this.bus.emit('floatingText', {
+      worldPos: cop.pos.clone().add(new THREE.Vector3(0, 2.0, 0)),
+      text: 'SPINOUT!',
+      kind: 'hit_cop',
+    });
+  }
+
+  applyGuardianDetonate(
+    origin: THREE.Vector3,
+    damage: number,
+    fullBlast: boolean,
+    onCameraTrauma: (amount: number) => void,
+  ): void {
+    const radius = 8.5;
+    const pushSpeed = fullBlast ? 28 : 14;
+    const stunSec = fullBlast ? 2.5 : 1.2;
+    for (const cop of this.units) {
+      if (cop.destroyed) continue;
+      if (Math.abs(cop.pos.y - origin.y) > 2.2) continue;
+      const dx = cop.pos.x - origin.x;
+      const dz = cop.pos.z - origin.z;
+      const dSq = dx * dx + dz * dz;
+      if (dSq > radius * radius || dSq <= 1e-5) continue;
+      const d = Math.sqrt(dSq);
+      const nx = dx / d;
+      const nz = dz / d;
+      cop.pos.x += nx * (fullBlast ? 1.5 : 0.8);
+      cop.pos.z += nz * (fullBlast ? 1.5 : 0.8);
+      cop.vel.set(nx * pushSpeed, 0, nz * pushSpeed);
+      cop.speed = pushSpeed;
+      cop.yaw = Math.atan2(-nx, -nz);
+      cop.stunTimer = Math.max(cop.stunTimer, stunSec);
+      this.damageCop(cop, damage, onCameraTrauma);
+      this.fx.spawnImpactBurst(cop.pos, fullBlast ? 16 : 10);
+    }
   }
 
   private triggerCopJuke(cop: PoliceUnit, onCameraTrauma: (amount: number) => void): void {

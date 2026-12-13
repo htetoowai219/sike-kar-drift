@@ -8,6 +8,9 @@ import {
   ROAD_BLOCKER_HALF_THICKNESS,
   ROAD_BLOCKER_MAX_ACTIVE,
   RoadBlockerSpanAxis,
+  TOLL_GATE_CYCLE_SEC,
+  TOLL_GATE_SPECS,
+  TOLL_PASS_RADIUS,
   TOWN_BLOCK_SPANS,
   TownAABB,
   buildRoadBlockerAABB,
@@ -65,6 +68,8 @@ export interface TollGate {
   phaseOffset: number;
   armAngle: number;
   isClosed: boolean;
+  passOverrideOpen: boolean;
+  overrideBlend: number;
 }
 
 export interface JumpRamp {
@@ -82,9 +87,36 @@ export interface TarPuddle {
   x: number;
   z: number;
   radius: number;
+  baseScale: number;
   life: number;
   maxLife: number;
   ownerGraceTimer: number;
+}
+
+export interface TarBombTelegraph {
+  group: THREE.Group;
+  ring: THREE.Mesh;
+  inner: THREE.Mesh;
+  x: number;
+  z: number;
+  radius: number;
+  delayLeft: number;
+  maxDelay: number;
+  durationSec: number;
+  ownerGraceSec: number;
+}
+
+export interface OilSlickPuddle {
+  mesh: THREE.Mesh;
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  baseScale: number;
+  life: number;
+  maxLife: number;
+  ownerGraceTimer: number;
+  isOwner: boolean;
 }
 
 export interface RoadBlockerMarker {
@@ -214,6 +246,41 @@ function createFacadeTexture(baseHex: string, shutterHex: string): THREE.CanvasT
   return tex;
 }
 
+function createOilSlickTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, 128, 128);
+
+  const grad = ctx.createRadialGradient(64, 64, 6, 64, 64, 62);
+  grad.addColorStop(0, 'rgba(12, 14, 24, 0.96)');
+  grad.addColorStop(0.55, 'rgba(32, 16, 48, 0.92)');
+  grad.addColorStop(0.78, 'rgba(24, 96, 118, 0.85)');
+  grad.addColorStop(0.92, 'rgba(162, 54, 184, 0.72)');
+  grad.addColorStop(1, 'rgba(12, 12, 18, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(64, 64, 62, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Iridescent swirl highlights
+  ctx.strokeStyle = 'rgba(72, 236, 212, 0.45)';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.arc(58, 60, 28, 0.3, 2.4);
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(232, 121, 249, 0.42)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(70, 68, 22, 3.1, 5.4);
+  ctx.stroke();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 export class TownWorld {
   readonly group = new THREE.Group();
   readonly colliders: AABB[] = [];
@@ -226,6 +293,8 @@ export class TownWorld {
   readonly tollGates: TollGate[] = [];
   readonly ramps: JumpRamp[] = [];
   readonly tarPuddles: TarPuddle[] = [];
+  readonly tarBombTelegraphs: TarBombTelegraph[] = [];
+  readonly oilSlicks: OilSlickPuddle[] = [];
   readonly landmarks: LandmarkZone[] = [];
 
   readonly policeStationSpawn = new THREE.Vector3(0, 0, -140);
@@ -264,7 +333,20 @@ export class TownWorld {
     roughness: 0.18,
     metalness: 0.35,
   });
+  private sharedTarZoneMat = new THREE.MeshStandardMaterial({
+    color: 0x1d112b,
+    emissive: 0x12061e,
+    emissiveIntensity: 0.35,
+    roughness: 0.16,
+    metalness: 0.38,
+  });
+  private sharedOilMat = new THREE.MeshBasicMaterial({
+    map: createOilSlickTexture(),
+    transparent: true,
+    depthWrite: false,
+  });
   private tarGeo = new THREE.CylinderGeometry(2.65, 2.75, 0.05, 16);
+  private oilGeo = new THREE.CircleGeometry(2.8, 24);
   private readonly roadBlockers: ActiveRoadBlocker[] = [];
   private readonly roadBlockerAABBs: TownAABB[] = [];
   private readonly hazardStripeTex = createHazardStripeTexture();
@@ -1049,26 +1131,11 @@ export class TownWorld {
 
   private buildTollGates(): void {
     // Toll gates placed across mid-avenue segments; staggered phases so routes stay dynamic
-    const gateSpecs: { x: number; z: number; spanAxis: 'x' | 'z'; phase: number }[] = [
-      { x: 0, z: -72, spanAxis: 'x', phase: 0 },
-      { x: 0, z: 72, spanAxis: 'x', phase: 4.5 },
-      { x: -72, z: 0, spanAxis: 'z', phase: 2.2 },
-      { x: 72, z: 0, spanAxis: 'z', phase: 7.0 },
-      { x: -48, z: -72, spanAxis: 'x', phase: 5.5 },
-      { x: 48, z: 72, spanAxis: 'x', phase: 1.2 },
-      { x: -96, z: -48, spanAxis: 'x', phase: 8.4 },
-      { x: 96, z: 48, spanAxis: 'x', phase: 3.7 },
-      { x: -120, z: -96, spanAxis: 'z', phase: 6.1 },
-      { x: 120, z: 96, spanAxis: 'z', phase: 9.8 },
-      { x: 0, z: -120, spanAxis: 'x', phase: 10.5 },
-      { x: 0, z: 120, spanAxis: 'x', phase: 2.9 },
-    ];
-
     const boothMat = new THREE.MeshStandardMaterial({ color: 0x3b4858, roughness: 0.65 });
     const whiteMat = new THREE.MeshStandardMaterial({ color: 0xf4f4f6, roughness: 0.45 });
     const redMat = new THREE.MeshStandardMaterial({ color: 0xd9352b, roughness: 0.45 });
 
-    for (const spec of gateSpecs) {
+    for (const spec of TOLL_GATE_SPECS) {
       const g = new THREE.Group();
       g.position.set(spec.x, 0, spec.z);
       if (spec.spanAxis === 'z') {
@@ -1118,6 +1185,8 @@ export class TownWorld {
         phaseOffset: spec.phase,
         armAngle: 1.38,
         isClosed: false,
+        passOverrideOpen: false,
+        overrideBlend: 0,
       });
     }
   }
@@ -1293,6 +1362,23 @@ export class TownWorld {
     }
     this.tarPuddles.length = 0;
 
+    // Clear tar bomb telegraphs
+    for (const tb of this.tarBombTelegraphs) {
+      this.disposeTarBombTelegraph(tb);
+    }
+    this.tarBombTelegraphs.length = 0;
+
+    // Clear oil slicks
+    for (const oil of this.oilSlicks) {
+      this.group.remove(oil.mesh);
+    }
+    this.oilSlicks.length = 0;
+
+    for (const gate of this.tollGates) {
+      gate.passOverrideOpen = false;
+      gate.overrideBlend = 0;
+    }
+
     // Restore crates
     for (const c of this.crates) {
       c.broken = false;
@@ -1314,7 +1400,10 @@ export class TownWorld {
     // Reset pickups
     for (let i = 0; i < this.pickups.length; i++) {
       const pk = this.pickups[i];
-      const p = this.pickupPositions[i % this.pickupPositions.length];
+      const p =
+        i === 0
+          ? this.teaShopPickupPos
+          : this.pickupPositions[(i - 1) % this.pickupPositions.length];
       pk.pos.copy(p);
       pk.group.position.set(p.x, 0, p.z);
       pk.active = true;
@@ -1339,10 +1428,181 @@ export class TownWorld {
       x,
       z,
       radius: 2.65,
+      baseScale: 1,
       life: 14.0,
       maxLife: 14.0,
       ownerGraceTimer: ownerGraceSec,
     });
+  }
+
+  spawnTarBombTelegraph(
+    x: number,
+    z: number,
+    delaySec = 1.2,
+    radius = 10.0,
+    durationSec = 10.0,
+    ownerGraceSec = 0,
+  ): void {
+    const grp = new THREE.Group();
+    grp.position.set(x, 0.05, z);
+
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(Math.max(0.5, radius - 0.55), radius, 36),
+      new THREE.MeshBasicMaterial({
+        color: 0xf59e0b,
+        transparent: true,
+        opacity: 0.9,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    ring.rotation.x = -Math.PI / 2;
+    grp.add(ring);
+
+    const inner = new THREE.Mesh(
+      new THREE.CircleGeometry(radius * 0.96, 36),
+      new THREE.MeshBasicMaterial({
+        color: 0x7c3aed,
+        transparent: true,
+        opacity: 0.25,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    inner.rotation.x = -Math.PI / 2;
+    inner.position.y = -0.005;
+    grp.add(inner);
+
+    this.group.add(grp);
+    this.tarBombTelegraphs.push({
+      group: grp,
+      ring,
+      inner,
+      x,
+      z,
+      radius,
+      delayLeft: delaySec,
+      maxDelay: delaySec,
+      durationSec,
+      ownerGraceSec,
+    });
+  }
+
+  spawnTarZone(
+    x: number,
+    z: number,
+    radius = 10.0,
+    durationSec = 10.0,
+    ownerGraceSec = 0,
+  ): void {
+    const baseScale = radius / 2.65;
+    const mesh = new THREE.Mesh(this.tarGeo, this.sharedTarZoneMat);
+    mesh.position.set(x, 0.03, z);
+    mesh.scale.set(baseScale, 1, baseScale);
+    mesh.receiveShadow = true;
+    this.group.add(mesh);
+    this.tarPuddles.push({
+      mesh,
+      x,
+      z,
+      radius,
+      baseScale,
+      life: durationSec,
+      maxLife: durationSec,
+      ownerGraceTimer: ownerGraceSec,
+    });
+  }
+
+  clearTarInCone(
+    originX: number,
+    originZ: number,
+    yaw: number,
+    reach = 14.0,
+    halfAngleRad = (38 * Math.PI) / 180,
+  ): number {
+    const fwdX = -Math.sin(yaw);
+    const fwdZ = -Math.cos(yaw);
+    const tanHalf = Math.tan(halfAngleRad);
+    let cleared = 0;
+
+    for (let i = this.tarPuddles.length - 1; i >= 0; i--) {
+      const p = this.tarPuddles[i];
+      const dx = p.x - originX;
+      const dz = p.z - originZ;
+      const proj = dx * fwdX + dz * fwdZ;
+      const clampedProj = Math.max(0, Math.min(reach, proj));
+      const cx = originX + fwdX * clampedProj;
+      const cz = originZ + fwdZ * clampedProj;
+      const dPerp = Math.hypot(p.x - cx, p.z - cz);
+      const coneHalfWidth = clampedProj * tanHalf + 0.8;
+      const hit =
+        proj >= -p.radius * 0.45 &&
+        proj <= reach + p.radius * 0.7 &&
+        dPerp <= coneHalfWidth + p.radius * 0.65;
+      if (hit) {
+        this.group.remove(p.mesh);
+        this.tarPuddles.splice(i, 1);
+        cleared += 1;
+      }
+    }
+    return cleared;
+  }
+
+  private disposeTarBombTelegraph(tb: TarBombTelegraph): void {
+    this.group.remove(tb.group);
+    tb.ring.geometry.dispose();
+    (tb.ring.material as THREE.Material).dispose();
+    tb.inner.geometry.dispose();
+    (tb.inner.material as THREE.Material).dispose();
+  }
+
+  spawnOilSlick(
+    x: number,
+    z: number,
+    radius = 2.8,
+    durationSec = 16.0,
+    ownerGraceSec = 1.0,
+    isOwner = true,
+    y = 0,
+  ): void {
+    const surfaceY = this.getSurfaceHeight(x, z, y);
+    const baseScale = radius / 2.8;
+    const mesh = new THREE.Mesh(this.oilGeo, this.sharedOilMat);
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set(x, surfaceY + 0.032, z);
+    mesh.scale.set(baseScale, baseScale, 1);
+    this.group.add(mesh);
+    this.oilSlicks.push({
+      mesh,
+      x,
+      y: surfaceY,
+      z,
+      radius,
+      baseScale,
+      life: durationSec,
+      maxLife: durationSec,
+      ownerGraceTimer: ownerGraceSec,
+      isOwner,
+    });
+  }
+
+  checkOilSlickOverlap(
+    x: number,
+    z: number,
+    y: number,
+    forOwnerCheck: boolean,
+  ): OilSlickPuddle | null {
+    for (const slick of this.oilSlicks) {
+      if (forOwnerCheck && slick.isOwner && slick.ownerGraceTimer > 0) continue;
+      if (Math.abs(y - slick.y) >= 1.2) continue;
+      const dx = x - slick.x;
+      const dz = z - slick.z;
+      const hitR = slick.radius + 0.45;
+      if (dx * dx + dz * dz <= hitR * hitR) {
+        return slick;
+      }
+    }
+    return null;
   }
 
   /** Spawns a jump-proof 3D road barricade spanning the target avenue lane. */
@@ -1449,11 +1709,12 @@ export class TownWorld {
     pos: THREE.Vector3,
     yHeight: number,
     radius: number,
-    onShatter?: (cratePos: THREE.Vector3) => void,
+    onShatter?: (cratePos: THREE.Vector3, crateIndex: number) => void,
   ): boolean {
     if (yHeight > 0.75) return false;
     let hit = false;
-    for (const c of this.crates) {
+    for (let i = 0; i < this.crates.length; i++) {
+      const c = this.crates[i];
       if (c.broken) continue;
       const dx = pos.x - c.pos.x;
       const dz = pos.z - c.pos.z;
@@ -1463,7 +1724,7 @@ export class TownWorld {
         c.respawnTimer = 20.0;
         c.group.visible = false;
         hit = true;
-        onShatter?.(c.pos);
+        onShatter?.(c.pos, i);
       }
     }
     return hit;
@@ -1550,7 +1811,12 @@ export class TownWorld {
     return 0;
   }
 
-  update(dt: number, elapsedTime: number, playerPos: THREE.Vector3): void {
+  update(
+    dt: number,
+    elapsedTime: number,
+    playerPos: THREE.Vector3,
+    tollPassHolders: readonly { x: number; z: number }[] = [],
+  ): void {
     // Animate tea pickups
     for (let idx = 0; idx < this.pickups.length; idx++) {
       const pk = this.pickups[idx];
@@ -1583,37 +1849,64 @@ export class TownWorld {
       this.teaShopBeacon.scale.set(s, s, 1);
     }
 
-    // Update periodic Toll Gate arms (13s cycle)
-    const cycle = 13.0;
+    // Update periodic Toll Gate arms (13s cycle) + Toll Pass 24m proximity override
+    const cycle = TOLL_GATE_CYCLE_SEC;
+    const passRadiusSq = TOLL_PASS_RADIUS * TOLL_PASS_RADIUS;
     for (const gate of this.tollGates) {
       const t = (elapsedTime + gate.phaseOffset) % cycle;
+      let normalAngle = 0;
+      let normalClosed = false;
+      let normalColor = 0x22c55e;
+      let normalEmissive = 0x22c55e;
+
       if (t < 5.5) {
-        // Open
-        gate.armAngle = 1.38;
-        gate.isClosed = false;
-        gate.beaconMat.color.setHex(0x22c55e);
-        gate.beaconMat.emissive.setHex(0x22c55e);
+        normalAngle = 1.38;
+        normalClosed = false;
       } else if (t < 7.0) {
-        // Warning closing
         const frac = (t - 5.5) / 1.5;
-        gate.armAngle = THREE.MathUtils.lerp(1.38, 0.0, frac);
-        gate.isClosed = frac > 0.65;
+        normalAngle = THREE.MathUtils.lerp(1.38, 0.0, frac);
+        normalClosed = frac > 0.65;
         const flash = Math.floor(elapsedTime * 8) % 2 === 0;
-        gate.beaconMat.color.setHex(0xf59e0b);
-        gate.beaconMat.emissive.setHex(flash ? 0xf59e0b : 0x221100);
+        normalColor = 0xf59e0b;
+        normalEmissive = flash ? 0xf59e0b : 0x221100;
       } else if (t < 12.0) {
-        // Closed
-        gate.armAngle = 0;
-        gate.isClosed = true;
-        gate.beaconMat.color.setHex(0xef4444);
-        gate.beaconMat.emissive.setHex(0xef4444);
+        normalAngle = 0;
+        normalClosed = true;
+        normalColor = 0xef4444;
+        normalEmissive = 0xef4444;
       } else {
-        // Opening
         const frac = (t - 12.0) / 1.0;
-        gate.armAngle = THREE.MathUtils.lerp(0.0, 1.38, frac);
-        gate.isClosed = frac < 0.35;
+        normalAngle = THREE.MathUtils.lerp(0.0, 1.38, frac);
+        normalClosed = frac < 0.35;
+      }
+
+      let holderNear = false;
+      for (const h of tollPassHolders) {
+        const dx = h.x - gate.x;
+        const dz = h.z - gate.z;
+        if (dx * dx + dz * dz <= passRadiusSq) {
+          holderNear = true;
+          break;
+        }
+      }
+
+      gate.passOverrideOpen = holderNear;
+      if (holderNear) {
+        gate.overrideBlend = Math.min(1, gate.overrideBlend + dt / 0.22);
+      } else if (gate.overrideBlend > 0) {
+        gate.overrideBlend = Math.max(0, gate.overrideBlend - dt / 0.85);
+      }
+
+      if (gate.overrideBlend > 0.001) {
+        gate.armAngle = THREE.MathUtils.lerp(normalAngle, 1.38, gate.overrideBlend);
+        gate.isClosed = gate.armAngle < 0.55;
         gate.beaconMat.color.setHex(0x22c55e);
         gate.beaconMat.emissive.setHex(0x22c55e);
+      } else {
+        gate.armAngle = normalAngle;
+        gate.isClosed = normalClosed;
+        gate.beaconMat.color.setHex(normalColor);
+        gate.beaconMat.emissive.setHex(normalEmissive);
       }
       gate.armPivot.rotation.z = gate.armAngle;
     }
@@ -1637,8 +1930,38 @@ export class TownWorld {
         this.group.remove(p.mesh);
         this.tarPuddles.splice(i, 1);
       } else if (p.life < 1.5) {
-        const s = p.life / 1.5;
+        const s = p.baseScale * (p.life / 1.5);
         p.mesh.scale.set(s, 1, s);
+      }
+    }
+
+    // Update Tar-Bomb warning telegraphs -> detonate into 10m tar zone
+    for (let i = this.tarBombTelegraphs.length - 1; i >= 0; i--) {
+      const tb = this.tarBombTelegraphs[i];
+      tb.delayLeft -= dt;
+      const frac = 1 - Math.max(0, tb.delayLeft) / Math.max(0.01, tb.maxDelay);
+      const pulse = 0.85 + Math.sin(elapsedTime * 22) * 0.12;
+      tb.ring.scale.set(pulse, pulse, 1);
+      tb.inner.scale.setScalar(0.2 + 0.8 * frac);
+      (tb.inner.material as THREE.MeshBasicMaterial).opacity = 0.18 + 0.35 * frac;
+      if (tb.delayLeft <= 0) {
+        this.disposeTarBombTelegraph(tb);
+        this.tarBombTelegraphs.splice(i, 1);
+        this.spawnTarZone(tb.x, tb.z, tb.radius, tb.durationSec, tb.ownerGraceSec);
+      }
+    }
+
+    // Fade & expire Oil Slicks
+    for (let i = this.oilSlicks.length - 1; i >= 0; i--) {
+      const oil = this.oilSlicks[i];
+      oil.life -= dt;
+      if (oil.ownerGraceTimer > 0) oil.ownerGraceTimer = Math.max(0, oil.ownerGraceTimer - dt);
+      if (oil.life <= 0) {
+        this.group.remove(oil.mesh);
+        this.oilSlicks.splice(i, 1);
+      } else if (oil.life < 1.2) {
+        const s = oil.baseScale * (oil.life / 1.2);
+        oil.mesh.scale.set(s, s, 1);
       }
     }
 
